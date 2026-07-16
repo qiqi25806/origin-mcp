@@ -3,10 +3,8 @@ visible = true
 operation_timeout_seconds = 120
 
 [files]
-allowed_roots = [
-  "D:/PhD/codex-project/balance-forece_person-reader"
-]
+allowed_roots = ["origin_workspace"]
 overwrite_by_default = false
 
 [templates]
-directory = "D:/PhD/codex-project/balance-forece_person-reader/origin_templates"
+directory = "origin_workspace/origin_templates"

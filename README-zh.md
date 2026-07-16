@@ -8,6 +8,7 @@ Origin MCP 是一个在 Windows 上通过 stdio 运行的 MCP 服务，用于控
 
 - Windows 和兼容的 64 位 OriginPro。
 - 固定 Anaconda 根目录为 `E:\Anaconda`，环境名为 `origin-mcp`。
+- 基础版将稳定 MCP v1 固定为 `mcp[cli]==1.28.1`，并排除 MCP v2 预发布版本。
 - 如需打开交互式 Anaconda 命令提示符，请原样使用：
 
 ```text
@@ -34,10 +35,10 @@ Origin MCP 是一个在 Windows 上通过 stdio 运行的 MCP 服务，用于控
 
 ```powershell
 Copy-Item .\origin-mcp.example.toml .\origin-mcp.toml
-New-Item -ItemType Directory -Force .\origin_templates
+New-Item -ItemType Directory -Force .\origin_workspace\origin_templates
 ```
 
-示例包含 `[origin]`、`[files]` 和 `[templates]` 三部分。`allowed_roots` 至少要有一个允许目录，模板目录必须预先存在，并且位于某个允许目录内。
+示例包含 `[origin]`、`[files]` 和 `[templates]` 三部分。其收窄后的默认值为 `allowed_roots = ["origin_workspace"]` 和 `directory = "origin_workspace/origin_templates"`。相对路径从配置文件所在目录解析。上面的命令会同时创建工作目录及其模板目录；仓库根目录和 `.git` 仍在允许的文件系统边界之外。
 
 ## 启动 stdio 服务
 
@@ -73,4 +74,4 @@ $env:ORIGIN_MCP_RUN_INTEGRATION='1'
 
 ## 故障排查
 
-首先运行 `& 'E:\Anaconda\Scripts\conda.exe' --version`；在测试这个绝对路径之前，不得声称 Conda 缺失。如果导入失败，请使用上面的可编辑安装命令安装当前检出。如果 MCP 客户端初始化时挂起，请确认存在 `--no-capture-output`，并确认日志没有写入 stdout。如果配置加载失败，请检查 `ORIGIN_MCP_CONFIG`、每个 `allowed_roots` 路径和已经存在的模板目录。若客户端中断后 Origin 仍然打开，应尽可能重新连接并显式执行丢弃清理；否则只关闭服务启动的独立实例，不要关闭无关的用户会话。
+首先运行 `& 'E:\Anaconda\Scripts\conda.exe' --version`；在测试这个绝对路径之前，不得声称 Conda 缺失。如果导入失败，请使用上面的可编辑安装命令安装当前检出。如果 MCP 客户端初始化时挂起，请确认存在 `--no-capture-output`，并确认日志没有写入 stdout。如果配置加载失败，请检查 `ORIGIN_MCP_CONFIG`、每个 `allowed_roots` 路径和已经存在的模板目录。第一阶段不能附加到先前服务进程的会话，也不能恢复其所有权。如果服务/stdio 进程已经退出但它的 Origin 实例仍在，请识别并手动关闭仅由本桥接器启动的独立 Origin 实例；绝不能关闭无关的用户会话。不保存就关闭会丢弃未保存工作，因此如需保留内容，应先在该独立 Origin 界面中手动保存，再将其关闭。

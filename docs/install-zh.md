@@ -4,7 +4,7 @@
 
 ## 1. 前置条件
 
-使用 Windows、兼容的 64 位 OriginPro，以及本仓库固定的 Anaconda 安装目录 `E:\Anaconda`。专用环境名为 `origin-mcp`。
+使用 Windows、兼容的 64 位 OriginPro，以及本仓库固定的 Anaconda 安装目录 `E:\Anaconda`。专用环境名为 `origin-mcp`。本基础版将稳定 MCP v1 固定为 `mcp[cli]==1.28.1`，并排除 MCP v2 预发布版本。
 
 交互式激活命令必须原样使用：
 
@@ -42,7 +42,7 @@
 
 ```powershell
 Copy-Item .\origin-mcp.example.toml .\origin-mcp.toml
-New-Item -ItemType Directory -Force .\origin_templates
+New-Item -ItemType Directory -Force .\origin_workspace\origin_templates
 ```
 
 编辑 `origin-mcp.toml`。基础版读取以下内容：
@@ -53,16 +53,14 @@ visible = true
 operation_timeout_seconds = 120
 
 [files]
-allowed_roots = [
-  "D:/PhD/codex-project/balance-forece_person-reader"
-]
+allowed_roots = ["origin_workspace"]
 overwrite_by_default = false
 
 [templates]
-directory = "D:/PhD/codex-project/balance-forece_person-reader/origin_templates"
+directory = "origin_workspace/origin_templates"
 ```
 
-如果检出位置不同，请替换示例路径。模板目录必须已经存在，并且等于某个 `allowed_roots` 项或位于其下。相对路径按配置文件所在目录解析。
+两个路径都相对于配置文件所在目录解析。创建命令会在服务加载配置前建立 `origin_workspace` 及其子目录 `origin_workspace/origin_templates`。这个收窄后的默认值只公开该工作目录，不公开仓库根目录或 `.git`。如果有意迁移工作目录，仍须把模板目录置于某个允许根目录内，并在启动前创建它。
 
 安全规则采用默认拒绝：至少需要一个允许根目录；规范化路径位于所有允许目录之外时返回 `PATH_NOT_ALLOWED`；当 `overwrite_by_default = false` 时，已有输出目标返回 `FILE_EXISTS`。基础版 `origin_close_session` 的模式没有逐次请求覆盖选项，因此请保存到新文件名，或有意识地修改配置默认值。`allowed_roots` 应尽可能收窄，绝不能借此授权访问无关的敏感数据。
 
@@ -121,4 +119,4 @@ $env:ORIGIN_MCP_RUN_INTEGRATION='1'
 3. 如果 stdio 初始化挂起，请确认客户端参数包含 `--no-capture-output`、工作目录正确，并且 stdout 只包含 MCP 消息。
 4. 如果配置失败，请检查绝对 `ORIGIN_MCP_CONFIG` 值，确认 TOML 有效，创建模板目录，并将其置于 `allowed_roots` 内。
 5. 如果保存返回 `FILE_EXISTS`，请选择新目标。不要为了绕过意外冲突而削弱覆盖策略。
-6. 如果客户端中断后 Origin 仍然可见，请识别本服务创建的独立实例。优先显式执行丢弃清理；不要关闭无关的交互式 Origin 工作。
+6. 第一阶段不能附加到先前服务进程的会话，也不能恢复其所有权。如果服务/stdio 进程已经退出但它的 Origin 实例仍在，请识别并手动关闭仅由本桥接器启动的独立实例；绝不能关闭无关的交互式 Origin 工作。手动关闭而不保存会丢弃未保存更改，因此需要保留的内容应先在该独立 Origin 界面中保存。

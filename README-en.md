@@ -8,6 +8,7 @@ For the complete setup and troubleshooting procedure, see [docs/install-en.md](d
 
 - Windows with a compatible 64-bit OriginPro installation.
 - The fixed Anaconda root is `E:\Anaconda`; the environment is named `origin-mcp`.
+- The foundation pins stable MCP v1 as `mcp[cli]==1.28.1` and excludes MCP v2 prereleases.
 - To open an interactive Anaconda prompt, use exactly:
 
 ```text
@@ -34,10 +35,10 @@ Run only one of the first two environment commands. Copy the example configurati
 
 ```powershell
 Copy-Item .\origin-mcp.example.toml .\origin-mcp.toml
-New-Item -ItemType Directory -Force .\origin_templates
+New-Item -ItemType Directory -Force .\origin_workspace\origin_templates
 ```
 
-The example contains `[origin]`, `[files]`, and `[templates]` sections. `allowed_roots` must contain at least one permitted root, and the template directory must already exist inside one of those roots.
+The example contains `[origin]`, `[files]`, and `[templates]` sections. Its narrow defaults are `allowed_roots = ["origin_workspace"]` and `directory = "origin_workspace/origin_templates"`. Relative paths resolve from the configuration file's directory. The command above creates both the workspace and its template directory; the repository root and `.git` remain outside the allowed filesystem boundary.
 
 ## Start the stdio server
 
@@ -73,4 +74,4 @@ The integration test is opt-in because it launches a visible, independent real O
 
 ## Troubleshooting
 
-First run `& 'E:\Anaconda\Scripts\conda.exe' --version`; do not claim Conda is missing until this absolute path has been tested. If imports fail, install this checkout with the editable-install command above. If an MCP client hangs during initialization, confirm that `--no-capture-output` is present and that no logging is being sent to stdout. If configuration loading fails, verify `ORIGIN_MCP_CONFIG`, every `allowed_roots` path, and the existing template directory. If Origin remains open after an interrupted client, reconnect for explicit discard cleanup when possible; otherwise close only the independent instance that the server started, not an unrelated user session.
+First run `& 'E:\Anaconda\Scripts\conda.exe' --version`; do not claim Conda is missing until this absolute path has been tested. If imports fail, install this checkout with the editable-install command above. If an MCP client hangs during initialization, confirm that `--no-capture-output` is present and that no logging is being sent to stdout. If configuration loading fails, verify `ORIGIN_MCP_CONFIG`, every `allowed_roots` path, and the existing template directory. Phase 1 cannot attach to or recover ownership from a previous server process. If the server/stdio process is gone and its Origin instance remains, identify and manually close only the independent Origin instance launched by this bridge; never close unrelated user sessions. Closing it without saving discards unsaved work, so save needed work manually in that independent Origin UI before closing it.

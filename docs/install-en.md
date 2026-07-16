@@ -4,7 +4,7 @@ This guide installs the foundation server, configures its security boundary, lau
 
 ## 1. Prerequisites
 
-Use Windows, a compatible 64-bit OriginPro installation, and the repository's fixed Anaconda installation at `E:\Anaconda`. The dedicated environment name is `origin-mcp`.
+Use Windows, a compatible 64-bit OriginPro installation, and the repository's fixed Anaconda installation at `E:\Anaconda`. The dedicated environment name is `origin-mcp`. This foundation pins stable MCP v1 as `mcp[cli]==1.28.1` and excludes MCP v2 prereleases.
 
 For an interactive activated prompt, use exactly:
 
@@ -42,7 +42,7 @@ Install the current checkout so both the `pytest.exe` entry point and MCP client
 
 ```powershell
 Copy-Item .\origin-mcp.example.toml .\origin-mcp.toml
-New-Item -ItemType Directory -Force .\origin_templates
+New-Item -ItemType Directory -Force .\origin_workspace\origin_templates
 ```
 
 Edit `origin-mcp.toml`. The foundation reads:
@@ -53,16 +53,14 @@ visible = true
 operation_timeout_seconds = 120
 
 [files]
-allowed_roots = [
-  "D:/PhD/codex-project/balance-forece_person-reader"
-]
+allowed_roots = ["origin_workspace"]
 overwrite_by_default = false
 
 [templates]
-directory = "D:/PhD/codex-project/balance-forece_person-reader/origin_templates"
+directory = "origin_workspace/origin_templates"
 ```
 
-Replace the example paths if the checkout is elsewhere. The template directory must exist and be equal to or below one of the configured `allowed_roots`. Relative paths are resolved against the configuration file's directory.
+Both paths are relative to the configuration file's directory. The creation command makes `origin_workspace` and its `origin_workspace/origin_templates` child before the server loads the configuration. This narrow default exposes only that workspace, not the repository root or `.git`. If you intentionally relocate the workspace, keep the template directory inside an allowed root and create it before launch.
 
 Security rules are fail-closed: at least one allowed root is required; normalized paths outside all roots return `PATH_NOT_ALLOWED`; and existing output targets return `FILE_EXISTS` while `overwrite_by_default = false`. The foundation `origin_close_session` schema has no per-request overwrite option, so save to a new filename or deliberately change the configured default. Keep `allowed_roots` narrow and never use it to grant access to unrelated sensitive data.
 
@@ -121,4 +119,4 @@ The integration test creates a visible independent Origin instance, probes it, a
 3. If stdio initialization hangs, ensure the client arguments include `--no-capture-output`, the working directory is correct, and stdout contains only MCP messages.
 4. If configuration fails, check the absolute `ORIGIN_MCP_CONFIG` value, ensure the TOML is valid, create the template directory, and keep it inside `allowed_roots`.
 5. If saving returns `FILE_EXISTS`, choose a new target. Do not weaken overwrite policy merely to bypass an unexpected collision.
-6. If an interrupted client leaves Origin visible, identify the independent instance created by this server. Prefer explicit discard cleanup; do not close unrelated interactive Origin work.
+6. Phase 1 cannot attach to or recover ownership from a previous server process. If the server/stdio process is gone but its Origin instance remains, identify and manually close only the independent instance launched by this bridge; never close unrelated interactive Origin work. Manual close without saving discards unsaved changes, so first save any work that must be retained in that independent Origin UI.
