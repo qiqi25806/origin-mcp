@@ -12,6 +12,7 @@ env/
 .env
 origin-mcp.toml
 .worktrees/
+.superpowers/
 
 # IDE and operating-system files
 .idea/
