@@ -23,6 +23,7 @@ FOUNDATION_TOOLS = {
     "origin_import_data",
     "origin_create_plot",
     "origin_inspect_graph",
+    "origin_edit_graph",
 }
 CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
 WORKTREE = Path(__file__).resolve().parents[2]
@@ -326,6 +327,98 @@ async def test_inspect_graph_tool_returns_stable_object_failure(
 
     assert result.structuredContent["ok"] is False
     assert result.structuredContent["error"]["code"] == "OBJECT_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_edit_graph_tool_schema_result_and_validation_envelopes(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "style.csv"
+    source.write_text("X,Y\n0,1\n1,2\n", encoding="utf-8")
+    adapter = FakeOriginAdapter()
+    app = create_app(settings, adapter)
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["origin_edit_graph"].inputSchema
+        assert schema["required"] == ["graph_id"]
+        assert set(schema["properties"]) == {"graph_id", "theme", "patch"}
+        patch_schema = next(
+            item
+            for item in schema["properties"]["patch"]["anyOf"]
+            if item.get("type") == "object"
+        )
+        assert patch_schema["additionalProperties"] is False
+        assert set(patch_schema["properties"]) == {
+            "canvas_width_inches",
+            "canvas_height_inches",
+            "x_min",
+            "x_max",
+            "y_min",
+            "y_max",
+            "x_scale",
+            "y_scale",
+            "font_family",
+            "font_size",
+            "title",
+            "x_title",
+            "y_title",
+            "legend_visible",
+            "x_grid_visible",
+            "y_grid_visible",
+            "line_color",
+            "line_style",
+            "line_width",
+            "symbol_kind",
+            "symbol_size",
+            "symbol_color",
+        }
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "X", "y": ["Y"]},
+        )
+        plotted = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "line",
+                "x": "X",
+                "y": ["Y"],
+                "theme": "origin_default",
+            },
+        )
+        graph_id = plotted.structuredContent["data"]["graph_id"]
+        edited = await client.call_tool(
+            "origin_edit_graph",
+            {
+                "graph_id": graph_id,
+                "theme": "minimal",
+                "patch": {"legend_visible": False, "title": "", "line_width": 0},
+            },
+        )
+        invalid_color = await client.call_tool(
+            "origin_edit_graph",
+            {"graph_id": graph_id, "patch": {"line_color": "not-a-color"}},
+        )
+        unknown = await client.call_tool(
+            "origin_edit_graph",
+            {"graph_id": graph_id, "patch": {"mystery_style": 1}},
+        )
+
+    assert edited.structuredContent["ok"] is True
+    assert edited.structuredContent["data"]["graph_id"] == "graph-001"
+    assert edited.structuredContent["data"]["theme"] == "minimal"
+    assert edited.structuredContent["data"]["applied_style"]["legend_visible"] is False
+    assert edited.structuredContent["data"]["applied_style"]["title"] == ""
+    assert edited.structuredContent["data"]["applied_style"]["line_width"] == 0.0
+    assert invalid_color.structuredContent["ok"] is False
+    assert invalid_color.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+    assert unknown.structuredContent["ok"] is False
+    assert unknown.structuredContent["error"]["code"] == "INVALID_PARAMETER"
 
 
 @pytest.mark.asyncio

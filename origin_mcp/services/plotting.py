@@ -10,6 +10,7 @@ from origin_mcp.models import (
     PlotType,
 )
 from origin_mcp.sessions import SessionManager
+from origin_mcp.themes import THEMES
 
 
 class CreatePlotRequest(BaseModel):
@@ -98,10 +99,35 @@ class PlottingService:
                 book_name=book.origin_name,
             )
             if len(created.plot_names) != len(request.y):
+                try:
+                    self._manager.adapter.delete_graph(created.graph_name)
+                except OriginMCPError as cleanup_exc:
+                    raise OriginMCPError(
+                        ErrorCode.ORIGIN_ERROR,
+                        "Origin returned an incomplete plot result; "
+                        f"cleanup also failed: {cleanup_exc.message}",
+                    ) from cleanup_exc
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin returned an incomplete plot result",
                 )
+
+            try:
+                self._manager.adapter.edit_graph(
+                    created.graph_name,
+                    [created.layer_name],
+                    list(created.plot_names),
+                    dict(THEMES[request.theme]),
+                )
+            except OriginMCPError as exc:
+                try:
+                    self._manager.adapter.delete_graph(created.graph_name)
+                except OriginMCPError as cleanup_exc:
+                    raise OriginMCPError(
+                        exc.code,
+                        f"{exc.message}; cleanup also failed: {cleanup_exc.message}",
+                    ) from exc
+                raise
 
             graph = self._manager.registry.register(
                 session_id,
@@ -153,8 +179,10 @@ class PlottingService:
             raise cls._invalid("X column name must not be empty")
         if any(not column.strip() for column in request.y):
             raise cls._invalid("Y column names must not be empty")
-        if not request.theme.strip():
-            raise cls._invalid("Plot theme must not be empty")
+        if request.theme not in THEMES:
+            raise cls._invalid(
+                "Plot theme must be one of: " + ", ".join(THEMES)
+            )
         if request.title is not None and not request.title.strip():
             raise cls._invalid("Plot title must not be empty")
         if len(set(request.y)) != len(request.y):

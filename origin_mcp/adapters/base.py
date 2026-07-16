@@ -118,6 +118,16 @@ class OriginAdapter(Protocol):
 
     def inspect_graph(self, graph_name: str) -> AdapterGraphInspection: ...
 
+    def edit_graph(
+        self,
+        graph_name: str,
+        layer_names: list[str],
+        plot_names: list[str],
+        style: dict[str, object],
+    ) -> None: ...
+
+    def delete_graph(self, graph_name: str) -> None: ...
+
     def save(self, path: Path) -> None: ...
 
     def close(self, discard: bool) -> None: ...

@@ -36,6 +36,14 @@ class FakeCreatedPlot:
     plot_names: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class FakeStyleApplication:
+    graph_name: str
+    layer_names: list[str]
+    plot_names: list[str]
+    style: dict[str, object]
+
+
 class FakeOriginAdapter:
     def __init__(
         self,
@@ -43,12 +51,14 @@ class FakeOriginAdapter:
         dirty: bool = False,
         operation_delay: float = 0.0,
         version: str = "2026",
+        style_failure_key: str | None = None,
     ) -> None:
         self.alive = False
         self.owns_instance = False
         self.dirty = dirty
         self.operation_delay = operation_delay
         self.version = version
+        self.style_failure_key = style_failure_key
         self.visible = False
         self.project_path: Path | None = None
         self.objects: list[AdapterObject] = []
@@ -62,6 +72,9 @@ class FakeOriginAdapter:
         self.sheet_frames_by_identity: dict[tuple[str, str], pd.DataFrame] = {}
         self.created_plots: list[FakeCreatedPlot] = []
         self.graph_records: dict[str, FakeCreatedPlot] = {}
+        self.graph_styles: dict[str, dict[str, object]] = {}
+        self.plot_styles: dict[tuple[str, str], dict[str, object]] = {}
+        self.style_applications: list[FakeStyleApplication] = []
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -187,6 +200,9 @@ class FakeOriginAdapter:
         )
         self.created_plots.append(created)
         self.graph_records[graph_name] = created
+        self.graph_styles[graph_name] = {}
+        for plot_name in plot_names:
+            self.plot_styles[(graph_name, plot_name)] = {}
         self.objects.extend(
             [
                 AdapterObject(ObjectType.GRAPH, graph_name),
@@ -275,6 +291,75 @@ class FakeOriginAdapter:
             with self._operation_lock:
                 self._active_operations -= 1
 
+    def edit_graph(
+        self,
+        graph_name: str,
+        layer_names: list[str],
+        plot_names: list[str],
+        style: dict[str, object],
+    ) -> None:
+        self._require_alive()
+        try:
+            record = self.graph_records[graph_name]
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            ) from exc
+        if layer_names != [record.layer_name] or plot_names != record.plot_names:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin graph structure does not match registered objects",
+            )
+
+        plot_fields = {
+            "line_color",
+            "line_style",
+            "line_width",
+            "symbol_kind",
+            "symbol_size",
+            "symbol_color",
+        }
+        applied: list[str] = []
+        if style:
+            self.dirty = True
+        for key, value in style.items():
+            if key == self.style_failure_key:
+                context = ", ".join(applied) if applied else "none"
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Origin graph style update failed; applied: {context}; failed: {key}",
+                )
+            self.graph_styles[graph_name][key] = value
+            if key in plot_fields:
+                for plot_name in plot_names:
+                    self.plot_styles[(graph_name, plot_name)][key] = value
+            applied.append(key)
+        self.style_applications.append(
+            FakeStyleApplication(
+                graph_name=graph_name,
+                layer_names=list(layer_names),
+                plot_names=list(plot_names),
+                style=dict(style),
+            )
+        )
+
+    def delete_graph(self, graph_name: str) -> None:
+        self._require_alive()
+        try:
+            record = self.graph_records.pop(graph_name)
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            ) from exc
+        self.created_plots.remove(record)
+        self.graph_styles.pop(graph_name, None)
+        for plot_name in record.plot_names:
+            self.plot_styles.pop((graph_name, plot_name), None)
+        names = {graph_name, record.layer_name, *record.plot_names}
+        self.objects = [item for item in self.objects if item.origin_name not in names]
+
     def save(self, path: Path) -> None:
         self._require_alive()
         normalized = Path(path).resolve(strict=False)
@@ -303,6 +388,9 @@ class FakeOriginAdapter:
         self.sheet_frames_by_identity.clear()
         self.created_plots.clear()
         self.graph_records.clear()
+        self.graph_styles.clear()
+        self.plot_styles.clear()
+        self.style_applications.clear()
 
     def probe(self) -> bool:
         self._require_alive()

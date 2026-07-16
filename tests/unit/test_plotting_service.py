@@ -11,6 +11,7 @@ from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 from origin_mcp.services.data import DataService, ImportRequest
 from origin_mcp.services.plotting import CreatePlotRequest, PlottingService
+from origin_mcp.themes import THEMES
 from origin_mcp.sessions import SessionManager
 
 
@@ -90,6 +91,58 @@ async def test_create_plot_registers_expected_objects_and_bindings(
     assert sum(item.object_type is ObjectType.LAYER for item in registered) == 1
     assert sum(item.object_type is ObjectType.PLOT for item in registered) == plot_count
     assert adapter.created_plots[-1].sheet_name == "force"
+
+
+@pytest.mark.asyncio
+async def test_create_plot_applies_selected_theme_before_returning(
+    tmp_path: Path,
+) -> None:
+    service, _, adapter, sheet_id = await _started_service(tmp_path)
+
+    await service.create_plot(
+        CreatePlotRequest(
+            sheet_id=sheet_id,
+            plot_type=PlotType.LINE,
+            x="Time",
+            y=["Force"],
+            theme="presentation",
+        )
+    )
+
+    application = adapter.style_applications[-1]
+    assert application.graph_name == "Graph1"
+    assert application.style == THEMES["presentation"]
+
+
+@pytest.mark.asyncio
+async def test_create_plot_theme_failure_deletes_only_new_graph_and_registers_nothing(
+    tmp_path: Path,
+) -> None:
+    class FailingThemeAdapter(FakeOriginAdapter):
+        def edit_graph(self, graph_name, layer_names, plot_names, style):
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, "theme failed")
+
+    service, manager, adapter, sheet_id = await _started_service(
+        tmp_path,
+        FailingThemeAdapter(),
+    )
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.create_plot(
+            CreatePlotRequest(
+                sheet_id=sheet_id,
+                plot_type=PlotType.LINE,
+                x="Time",
+                y=["Force"],
+                theme="publication",
+            )
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.message == "theme failed"
+    assert adapter.created_plots == []
+    assert adapter.graph_records == {}
+    assert await manager.list_objects(ObjectType.GRAPH) == []
 
 
 @pytest.mark.asyncio

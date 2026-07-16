@@ -21,6 +21,12 @@ from origin_mcp.security import PathPolicy
 from origin_mcp.services.data import DataService, import_request_from_tool
 from origin_mcp.services.inspection import InspectionService
 from origin_mcp.services.plotting import PlottingService, plot_request_from_tool
+from origin_mcp.services.styling import (
+    GraphStylePatchPayload,
+    StylingService,
+    ThemeName,
+    edit_request_from_tool,
+)
 from origin_mcp.sessions import SessionManager
 
 
@@ -41,6 +47,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     data_service = DataService(manager)
     plotting_service = PlottingService(manager)
     inspection_service = InspectionService(manager)
+    styling_service = StylingService(manager)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -135,7 +142,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         x: str | None = None,
         y: list[str] | None = None,
         title: str | None = None,
-        theme: str = "publication",
+        theme: ThemeName = ThemeName.PUBLICATION,
     ) -> dict[str, Any]:
         try:
             result = await plotting_service.create_plot(
@@ -145,7 +152,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
                     x=x,
                     y=y,
                     title=title,
-                    theme=theme,
+                    theme=theme.value,
                 )
             )
             return ToolEnvelope.success(result).model_dump(mode="json")
@@ -156,6 +163,29 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     async def origin_inspect_graph(graph_id: str) -> dict[str, Any]:
         try:
             result = await inspection_service.inspect_graph(graph_id)
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_edit_graph")
+    async def origin_edit_graph(
+        graph_id: str,
+        theme: ThemeName | None = None,
+        patch: GraphStylePatchPayload | None = None,
+    ) -> dict[str, Any]:
+        """Apply a built-in theme and/or a partial validated graph-style patch.
+
+        Canvas dimensions are inches. Colors accept #RRGGBB or black, white,
+        red, green, blue, cyan, magenta, yellow, orange, and gray.
+        """
+        try:
+            result = await styling_service.edit_graph(
+                edit_request_from_tool(
+                    graph_id,
+                    None if theme is None else theme.value,
+                    patch,
+                )
+            )
             return ToolEnvelope.success(result).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()

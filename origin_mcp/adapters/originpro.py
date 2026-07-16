@@ -32,6 +32,22 @@ _INSPECTION_EXCEPTIONS = _COM_EXCEPTIONS + (
     TypeError,
     ValueError,
 )
+_STYLE_EXCEPTIONS = _INSPECTION_EXCEPTIONS + (KeyError,)
+
+_FONT_EXPRESSIONS = {
+    "Arial": "font(Arial)",
+    "Times New Roman": "font(Times New Roman)",
+    "Calibri": "font(Calibri)",
+}
+_LINE_STYLE_IDS = {"solid": 0, "dash": 1, "dot": 2, "dash_dot": 3}
+_SYMBOL_KIND_IDS = {
+    "none": 0,
+    "square": 1,
+    "circle": 2,
+    "triangle_up": 3,
+    "triangle_down": 4,
+    "diamond": 5,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +396,186 @@ class OriginProAdapter:
                 ErrorCode.ORIGIN_ERROR,
                 f"Origin failed to inspect graph {graph_name}: {exc}",
             ) from exc
+
+    def edit_graph(
+        self,
+        graph_name: str,
+        layer_names: list[str],
+        plot_names: list[str],
+        style: dict[str, object],
+    ) -> None:
+        self._require_responsive()
+        try:
+            graph = op.find_graph(graph_name)
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to resolve graph {graph_name}: {exc}",
+            ) from exc
+        if graph is None:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            )
+
+        try:
+            layers = list(graph)
+            actual_layer_names = [layer.name for layer in layers]
+            plots = [plot for layer in layers for plot in layer.plot_list()]
+            actual_plot_names = [plot.name for plot in plots]
+            if (
+                graph.name != graph_name
+                or actual_layer_names != layer_names
+                or actual_plot_names != plot_names
+            ):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin graph structure does not match registered objects",
+                )
+        except OriginMCPError:
+            raise
+        except _STYLE_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to validate graph {graph_name} before styling: {exc}",
+            ) from exc
+
+        applied: list[str] = []
+        if style:
+            # A later property may fail after earlier properties have already
+            # mutated Origin, so dirty state must be conservative.
+            self._mark_dirty()
+        for key, value in style.items():
+            try:
+                self._apply_graph_style_key(graph, layers, plots, key, value)
+            except _STYLE_EXCEPTIONS as exc:
+                context = ", ".join(applied) if applied else "none"
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin graph style update failed; "
+                    f"applied: {context}; failed: {key}; error: {exc}",
+                ) from exc
+            applied.append(key)
+
+    @staticmethod
+    def _apply_graph_style_key(graph, layers, plots, key: str, value: object) -> None:
+        if key == "canvas_width_inches":
+            graph.obj.SetWidth(float(value))
+            return
+        if key == "canvas_height_inches":
+            graph.obj.SetHeight(float(value))
+            return
+        if key in {"x_min", "x_max", "y_min", "y_max"}:
+            axis_name, bound = key.split("_", 1)
+            argument = "begin" if bound == "min" else "end"
+            for layer in layers:
+                layer.axis(axis_name).set_limits(**{argument: float(value)})
+            return
+        if key in {"x_scale", "y_scale"}:
+            axis_name = key[0]
+            for layer in layers:
+                layer.axis(axis_name).scale = str(value)
+            return
+        if key == "font_family":
+            # Font names never enter this expression dynamically: the validated
+            # enum selects one of these fixed constants.
+            font_index = int(op.lt_int(_FONT_EXPRESSIONS[str(value)]))
+            for layer in layers:
+                layer.set_int("x.label.font", font_index)
+                layer.set_int("y.label.font", font_index)
+                for name in ("xb", "yl", "legend"):
+                    label = layer.label(name)
+                    if label is not None:
+                        label.set_int("font", font_index)
+            return
+        if key == "font_size":
+            size = float(value)
+            for layer in layers:
+                layer.set_float("x.label.pt", size)
+                layer.set_float("y.label.pt", size)
+                for name in ("xb", "yl", "legend"):
+                    label = layer.label(name)
+                    if label is not None:
+                        label.set_float("fsize", size)
+            return
+        if key == "title":
+            graph.lname = str(value)
+            return
+        if key in {"x_title", "y_title"}:
+            label_name = "xb" if key == "x_title" else "yl"
+            for layer in layers:
+                label = layer.label(label_name)
+                if label is None:
+                    raise ValueError(f"Origin graph has no {label_name} axis-title label")
+                label.text = str(value)
+            return
+        if key == "legend_visible":
+            for layer in layers:
+                label = layer.label("legend")
+                if label is None:
+                    if bool(value):
+                        raise ValueError("Origin graph has no legend label")
+                    continue
+                label.show = bool(value)
+            return
+        if key in {"x_grid_visible", "y_grid_visible"}:
+            axis_name = key[0]
+            for layer in layers:
+                layer.set_int(f"{axis_name}.showgrids", int(bool(value)))
+            return
+        if key == "line_color":
+            color = int(op.ocolor(str(value)))
+            command = f"-cl {color}"
+            for plot in plots:
+                plot.set_cmd(command)
+            return
+        if key == "line_style":
+            command = f"-d {_LINE_STYLE_IDS[str(value)]}"
+            for plot in plots:
+                plot.set_cmd(command)
+            return
+        if key == "line_width":
+            command = f"-wp {float(value):g}"
+            for plot in plots:
+                plot.set_cmd(command)
+            return
+        if key == "symbol_kind":
+            kind = _SYMBOL_KIND_IDS[str(value)]
+            for plot in plots:
+                plot.symbol_kind = kind
+            return
+        if key == "symbol_size":
+            size = float(value)
+            for plot in plots:
+                plot.symbol_size = size
+            return
+        if key == "symbol_color":
+            color = int(op.ocolor(str(value)))
+            command = f"-cse {color}"
+            for plot in plots:
+                plot.set_cmd(command)
+            return
+        raise ValueError(f"Unsupported graph style field: {key}")
+
+    def delete_graph(self, graph_name: str) -> None:
+        self._require_responsive()
+        try:
+            graph = op.find_graph(graph_name)
+            if graph is None or graph.name != graph_name:
+                raise OriginMCPError(
+                    ErrorCode.OBJECT_NOT_FOUND,
+                    f"Origin graph not found: {graph_name}",
+                )
+            graph.destroy()
+        except OriginMCPError:
+            raise
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to delete graph {graph_name}: {exc}",
+            ) from exc
+        self._graph_bindings.pop(graph_name, None)
+        self._mark_dirty()
 
     @staticmethod
     def _inspection_integer(value: object, field: str) -> int:

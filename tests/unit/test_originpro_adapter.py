@@ -30,6 +30,8 @@ class FakeOriginProAPI:
         self.new_graph_calls: list[str] = []
         self.graphs: dict[str, FakeGraph] = {}
         self.find_graph_calls: list[str] = []
+        self.lt_int_calls: list[str] = []
+        self.ocolor_calls: list[str] = []
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
@@ -82,6 +84,18 @@ class FakeOriginProAPI:
     def find_graph(self, name: str):
         self.find_graph_calls.append(name)
         return self.graphs.get(name)
+
+    def lt_int(self, expression: str) -> int:
+        self.lt_int_calls.append(expression)
+        return {
+            "font(Arial)": 101,
+            "font(Times New Roman)": 102,
+            "font(Calibri)": 103,
+        }[expression]
+
+    def ocolor(self, color: str) -> int:
+        self.ocolor_calls.append(color)
+        return 777
 
 
 class FakeBook:
@@ -146,12 +160,43 @@ class FakePlot:
         self.symbol_kind = 4
         self.symbol_size = 7.5
         self.transparency = 15.0
+        self.set_cmd_calls: list[str] = []
+        self.set_cmd_error: BaseException | None = None
+
+    def set_cmd(self, *args: str) -> None:
+        self.set_cmd_calls.extend(args)
+        if self.set_cmd_error is not None:
+            raise self.set_cmd_error
 
 
 class FakeAxis:
     def __init__(self, limits: tuple[float, float, float], scale: int) -> None:
         self.limits = limits
         self.scale = scale
+        self.set_limits_calls: list[dict[str, float]] = []
+
+    def set_limits(self, **kwargs: float) -> None:
+        self.set_limits_calls.append(dict(kwargs))
+        begin, end, step = self.limits
+        self.limits = (
+            kwargs.get("begin", begin),
+            kwargs.get("end", end),
+            kwargs.get("step", step),
+        )
+
+
+class FakeLabel:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.show = True
+        self.float_properties: dict[str, float] = {}
+        self.int_properties: dict[str, int] = {}
+
+    def set_float(self, name: str, value: float) -> None:
+        self.float_properties[name] = value
+
+    def set_int(self, name: str, value: int) -> None:
+        self.int_properties[name] = value
 
 
 class FakeGraphLayer:
@@ -164,6 +209,13 @@ class FakeGraphLayer:
         self.axes = {
             "x": FakeAxis((0.0, 2.0, 1.0), 1),
             "y": FakeAxis((1.0, 5.0, 2.0), 1),
+        }
+        self.int_properties: dict[str, int] = {}
+        self.float_properties: dict[str, float] = {}
+        self.labels = {
+            "xb": FakeLabel("X"),
+            "yl": FakeLabel("Y"),
+            "legend": FakeLabel("Legend"),
         }
 
     def add_plot(self, worksheet, *, coly, type, **kwargs):
@@ -185,6 +237,15 @@ class FakeGraphLayer:
     def axis(self, name: str) -> FakeAxis:
         return self.axes[name]
 
+    def label(self, name: str) -> FakeLabel | None:
+        return self.labels.get(name.lower())
+
+    def set_int(self, name: str, value: int) -> None:
+        self.int_properties[name] = value
+
+    def set_float(self, name: str, value: float) -> None:
+        self.float_properties[name] = value
+
 
 class FakeGraph:
     def __init__(self, name: str) -> None:
@@ -194,6 +255,9 @@ class FakeGraph:
         self.destroy_error: BaseException | None = None
         self.lname_set_calls: list[str] = []
         self._lname = ""
+        self.obj = self
+        self.width_calls: list[float] = []
+        self.height_calls: list[float] = []
 
     def __getitem__(self, index: int) -> FakeGraphLayer:
         assert index == 0
@@ -215,6 +279,12 @@ class FakeGraph:
         self.destroy_calls += 1
         if self.destroy_error is not None:
             raise self.destroy_error
+
+    def SetWidth(self, value: float) -> None:
+        self.width_calls.append(value)
+
+    def SetHeight(self, value: float) -> None:
+        self.height_calls.append(value)
 
 
 @pytest.fixture
@@ -610,6 +680,171 @@ def test_create_plot_does_not_set_title_when_omitted(
     )
 
     assert origin_api.created_graphs[0].lname_set_calls == []
+
+
+def test_edit_graph_uses_exact_live_objects_and_supported_origin_apis(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    origin_api.worksheets["SourceSheet"] = FakeWorksheet("Book1")
+    adapter.create_plot(
+        "SourceSheet",
+        PlotType.MULTI_CURVE,
+        "Time",
+        ["Force", "Aux"],
+        None,
+    )
+
+    adapter.edit_graph(
+        "Graph1",
+        ["Layer1"],
+        ["Plot1", "Plot2"],
+        {
+            "canvas_width_inches": 6.5,
+            "canvas_height_inches": 4.5,
+            "x_min": 0.0,
+            "x_max": 10.0,
+            "y_min": -1.0,
+            "y_max": 5.0,
+            "x_scale": "linear",
+            "y_scale": "log10",
+            "font_family": "Times New Roman",
+            "font_size": 11.0,
+            "title": "",
+            "x_title": "Elapsed time",
+            "y_title": "Force",
+            "legend_visible": False,
+            "x_grid_visible": False,
+            "y_grid_visible": True,
+            "line_color": "#112233",
+            "line_style": "dash_dot",
+            "line_width": 2.5,
+            "symbol_kind": "square",
+            "symbol_size": 0.0,
+            "symbol_color": "red",
+        },
+    )
+
+    graph = origin_api.graphs["Graph1"]
+    layer = graph.layer
+    assert origin_api.find_graph_calls == ["Graph1"]
+    assert graph.width_calls == [6.5]
+    assert graph.height_calls == [4.5]
+    assert layer.axes["x"].set_limits_calls == [{"begin": 0.0}, {"end": 10.0}]
+    assert layer.axes["y"].set_limits_calls == [{"begin": -1.0}, {"end": 5.0}]
+    assert layer.axes["x"].scale == "linear"
+    assert layer.axes["y"].scale == "log10"
+    assert origin_api.lt_int_calls == ["font(Times New Roman)"]
+    assert layer.int_properties == {
+        "x.label.font": 102,
+        "y.label.font": 102,
+        "x.showgrids": 0,
+        "y.showgrids": 1,
+    }
+    assert layer.float_properties == {"x.label.pt": 11.0, "y.label.pt": 11.0}
+    assert graph.lname_set_calls == [""]
+    assert layer.labels["xb"].text == "Elapsed time"
+    assert layer.labels["yl"].text == "Force"
+    assert layer.labels["legend"].show is False
+    for label in layer.labels.values():
+        assert label.int_properties["font"] == 102
+        assert label.float_properties["fsize"] == 11.0
+    assert origin_api.ocolor_calls == ["#112233", "red"]
+    for plot in layer.plots:
+        assert plot.color == (12, 34, 56)
+        assert plot.set_cmd_calls == ["-cl 777", "-d 3", "-wp 2.5", "-cse 777"]
+        assert plot.symbol_kind == 1
+        assert plot.symbol_size == 0.0
+
+
+def test_edit_graph_rejects_wrong_live_plot_names_before_any_mutation(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    origin_api.worksheets["SourceSheet"] = FakeWorksheet("Book1")
+    adapter.create_plot("SourceSheet", PlotType.LINE, "Time", ["Force"], None)
+    graph = origin_api.graphs["Graph1"]
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.edit_graph(
+            "Graph1",
+            ["Layer1"],
+            ["StalePlot"],
+            {"canvas_width_inches": 7.0},
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert graph.width_calls == []
+
+
+def test_edit_graph_line_color_does_not_overwrite_symbol_edge_color(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    origin_api.worksheets["SourceSheet"] = FakeWorksheet("Book1")
+    adapter.create_plot("SourceSheet", PlotType.LINE, "Time", ["Force"], None)
+    plot = origin_api.graphs["Graph1"].layer.plots[0]
+    original_combined_color = plot.color
+
+    adapter.edit_graph(
+        "Graph1",
+        ["Layer1"],
+        ["Plot1"],
+        {"line_color": "#112233"},
+    )
+
+    assert plot.color == original_combined_color
+    assert plot.set_cmd_calls == ["-cl 777"]
+    assert origin_api.ocolor_calls == ["#112233"]
+
+
+def test_edit_graph_reports_midway_property_failure_context(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    origin_api.worksheets["SourceSheet"] = FakeWorksheet("Book1")
+    adapter.create_plot("SourceSheet", PlotType.LINE, "Time", ["Force"], None)
+    graph = origin_api.graphs["Graph1"]
+    adapter.save(Path("clean-before-failure.opju"))
+    assert adapter.status().dirty is False
+    failure = pywintypes.com_error(-2147467259, "line failed", None, None)
+    graph.layer.plots[0].set_cmd_error = failure
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.edit_graph(
+            "Graph1",
+            ["Layer1"],
+            ["Plot1"],
+            {"font_size": 12.0, "line_width": 2.0},
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "applied: font_size" in caught.value.message
+    assert "failed: line_width" in caught.value.message
+    assert caught.value.__cause__ is failure
+    assert adapter.status().dirty is True
+
+
+def test_delete_graph_resolves_exact_name_and_clears_recorded_binding(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    origin_api.worksheets["SourceSheet"] = FakeWorksheet("Book1")
+    adapter.create_plot("SourceSheet", PlotType.LINE, "Time", ["Force"], None)
+
+    adapter.delete_graph("Graph1")
+
+    assert origin_api.find_graph_calls == ["Graph1"]
+    assert origin_api.graphs["Graph1"].destroy_calls == 1
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.inspect_graph("Graph1")
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "recorded binding" in caught.value.message
 
 
 def test_create_plot_destroys_only_new_graph_and_preserves_primary_error(
