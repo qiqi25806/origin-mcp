@@ -11,15 +11,30 @@ from origin_mcp.adapters.base import (
     AdapterObject,
     AdapterSession,
     AdapterStatus,
+    CreatedGraph,
     ImportedSheet,
 )
 from origin_mcp.errors import ErrorCode, OriginMCPError
+from origin_mcp.models import PlotType
 
 
 _COM_EXCEPTIONS = (OSError, RuntimeError, pywintypes.com_error)
 
 
 class OriginProAdapter:
+    # OriginPro 1.1.15 accepts numeric plot IDs in GLayer.add_plot(). These
+    # template/ID pairs follow Origin's Plot Type IDs reference table.
+    PLOT_SPECS = {
+        PlotType.LINE: ("line", 200),
+        PlotType.SCATTER: ("scatter", 201),
+        PlotType.LINE_SYMBOL: ("linesymb", 202),
+        PlotType.COLUMN: ("column", 203),
+        PlotType.AREA: ("area", 204),
+        PlotType.HISTOGRAM: ("hist", 219),
+        PlotType.BOX: ("box", 206),
+        PlotType.MULTI_CURVE: ("line", 200),
+    }
+
     def __init__(self) -> None:
         self._owns_instance = False
         self._responsive = False
@@ -133,6 +148,84 @@ class OriginProAdapter:
             sheet_name=worksheet.name,
         )
 
+    def sheet_columns(self, sheet_name: str) -> list[str]:
+        self._require_responsive()
+        worksheet = self._find_worksheet(sheet_name)
+        try:
+            return [str(column) for column in worksheet.get_labels("L")]
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to read worksheet columns from {sheet_name}: {exc}",
+            ) from exc
+
+    def create_plot(
+        self,
+        sheet_name: str,
+        plot_type: PlotType,
+        x: str | None,
+        y: list[str],
+        title: str | None,
+    ) -> CreatedGraph:
+        self._require_responsive()
+        worksheet = self._find_worksheet(sheet_name)
+        template, plot_code = self.PLOT_SPECS[plot_type]
+        graph = None
+        try:
+            graph = op.new_graph(template=template)
+            if graph is None:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Origin did not create a graph from template {template}",
+                )
+            layer = graph[0]
+            plots = []
+            for column in y:
+                if x is None:
+                    plot = layer.add_plot(
+                        worksheet,
+                        coly=column,
+                        type=plot_code,
+                    )
+                else:
+                    plot = layer.add_plot(
+                        worksheet,
+                        coly=column,
+                        colx=x,
+                        type=plot_code,
+                    )
+                if plot is None:
+                    raise OriginMCPError(
+                        ErrorCode.ORIGIN_ERROR,
+                        f"Origin did not create a plot for column {column}",
+                    )
+                plots.append(plot)
+            layer.rescale()
+            if title is not None:
+                graph.lname = title
+            created = CreatedGraph(
+                graph_name=graph.name,
+                layer_name=layer.name,
+                plot_names=[plot.name for plot in plots],
+            )
+        except OriginMCPError as exc:
+            cleanup_error = self._destroy_failed_graph(graph)
+            if cleanup_error is None:
+                raise
+            raise OriginMCPError(
+                exc.code,
+                f"{exc.message}; cleanup also failed: {cleanup_error}",
+            ) from exc
+        except _COM_EXCEPTIONS as exc:
+            cleanup_error = self._destroy_failed_graph(graph)
+            message = f"Origin failed to create the plot: {exc}"
+            if cleanup_error is not None:
+                message += f"; cleanup also failed: {cleanup_error}"
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from exc
+
+        self._mark_dirty()
+        return created
+
     def save(self, path: Path) -> None:
         self._require_responsive()
         try:
@@ -214,6 +307,32 @@ class OriginProAdapter:
         self._visible = False
         self._project_path = None
         self._dirty = False
+
+    @staticmethod
+    def _find_worksheet(sheet_name: str):
+        try:
+            worksheet = op.find_sheet("w", sheet_name)
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to resolve worksheet {sheet_name}: {exc}",
+            ) from exc
+        if worksheet is None:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin worksheet not found: {sheet_name}",
+            )
+        return worksheet
+
+    @staticmethod
+    def _destroy_failed_graph(graph: object | None) -> BaseException | None:
+        if graph is None:
+            return None
+        try:
+            graph.destroy()
+        except _COM_EXCEPTIONS as exc:
+            return exc
+        return None
 
     @staticmethod
     def _destroy_failed_import(

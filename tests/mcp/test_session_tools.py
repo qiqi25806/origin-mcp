@@ -20,6 +20,7 @@ FOUNDATION_TOOLS = {
     "origin_close_session",
     "origin_list_objects",
     "origin_import_data",
+    "origin_create_plot",
 }
 CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
 WORKTREE = Path(__file__).resolve().parents[2]
@@ -138,6 +139,111 @@ async def test_import_data_tool_returns_structured_result(
         "origin_messages": [],
         "error": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_create_plot_tool_schema_and_structured_result(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force,Aux\n0,1,3\n1,2,4\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["origin_create_plot"].inputSchema
+        plot_type_schema = schema["properties"]["plot_type"]
+        if "$ref" in plot_type_schema:
+            definition = plot_type_schema["$ref"].rsplit("/", 1)[-1]
+            plot_type_schema = schema["$defs"][definition]
+        assert set(plot_type_schema["enum"]) == {
+            "line",
+            "scatter",
+            "line_symbol",
+            "column",
+            "area",
+            "histogram",
+            "box",
+            "multi_curve",
+        }
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "Time", "y": ["Force", "Aux"]},
+        )
+        result = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "multi_curve",
+                "x": "Time",
+                "y": ["Force", "Aux"],
+                "title": "Forces",
+                "theme": "presentation",
+            },
+        )
+
+    assert result.structuredContent == {
+        "ok": True,
+        "data": {
+            "graph_id": "graph-001",
+            "layer_id": "layer-001",
+            "plot_ids": ["plot-001", "plot-002"],
+            "plot_type": "multi_curve",
+            "theme": "presentation",
+            "bindings": [
+                {
+                    "plot_id": "plot-001",
+                    "sheet_id": "sheet-001",
+                    "x": "Time",
+                    "y": "Force",
+                },
+                {
+                    "plot_id": "plot-002",
+                    "sheet_id": "sheet-001",
+                    "x": "Time",
+                    "y": "Aux",
+                },
+            ],
+        },
+        "warnings": [],
+        "origin_messages": [],
+        "error": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_plot_tool_returns_stable_domain_failure(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force\n0,1\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "Time", "y": ["Force"]},
+        )
+        result = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "line",
+                "x": "Time",
+                "y": [],
+            },
+        )
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
 
 
 @pytest.mark.asyncio

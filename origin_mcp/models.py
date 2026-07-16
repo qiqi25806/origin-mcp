@@ -25,6 +25,33 @@ class ObjectType(str, Enum):
     REPORT = "report"
 
 
+class PlotType(str, Enum):
+    LINE = "line"
+    SCATTER = "scatter"
+    LINE_SYMBOL = "line_symbol"
+    COLUMN = "column"
+    AREA = "area"
+    HISTOGRAM = "histogram"
+    BOX = "box"
+    MULTI_CURVE = "multi_curve"
+
+
+class PlotBinding(BaseModel):
+    plot_id: str
+    sheet_id: str
+    x: str | None
+    y: str
+
+
+class GraphResult(BaseModel):
+    graph_id: str
+    layer_id: str
+    plot_ids: list[str]
+    plot_type: PlotType
+    theme: str
+    bindings: list[PlotBinding]
+
+
 class SessionInfo(BaseModel):
     session_id: str
     origin_version: str

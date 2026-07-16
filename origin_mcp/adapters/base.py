@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 
 import pandas as pd
 
-from origin_mcp.models import ObjectType
+from origin_mcp.models import ObjectType, PlotType
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +39,13 @@ class ImportedSheet:
     sheet_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class CreatedGraph:
+    graph_name: str
+    layer_name: str
+    plot_names: list[str]
+
+
 @runtime_checkable
 class OriginAdapter(Protocol):
     def start(self, visible: bool) -> AdapterSession: ...
@@ -53,6 +60,17 @@ class OriginAdapter(Protocol):
         book_name: str,
         sheet_name: str,
     ) -> ImportedSheet: ...
+
+    def sheet_columns(self, sheet_name: str) -> list[str]: ...
+
+    def create_plot(
+        self,
+        sheet_name: str,
+        plot_type: PlotType,
+        x: str | None,
+        y: list[str],
+        title: str | None,
+    ) -> CreatedGraph: ...
 
     def save(self, path: Path) -> None: ...
 

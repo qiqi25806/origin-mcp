@@ -9,10 +9,17 @@ from mcp.server.fastmcp import FastMCP
 from origin_mcp.adapters.base import OriginAdapter
 from origin_mcp.config import Settings
 from origin_mcp.errors import OriginMCPError
-from origin_mcp.models import CloseAction, ObjectType, SessionInfo, ToolEnvelope
+from origin_mcp.models import (
+    CloseAction,
+    ObjectType,
+    PlotType,
+    SessionInfo,
+    ToolEnvelope,
+)
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 from origin_mcp.services.data import DataService, import_request_from_tool
+from origin_mcp.services.plotting import PlottingService, plot_request_from_tool
 from origin_mcp.sessions import SessionManager
 
 
@@ -31,6 +38,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     app = FastMCP("Origin MCP", json_response=True)
     start_lock = asyncio.Lock()
     data_service = DataService(manager)
+    plotting_service = PlottingService(manager)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -112,6 +120,30 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
                     columns=columns,
                     x=x,
                     y=y,
+                )
+            )
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_create_plot")
+    async def origin_create_plot(
+        sheet_id: str,
+        plot_type: PlotType,
+        x: str | None = None,
+        y: list[str] | None = None,
+        title: str | None = None,
+        theme: str = "publication",
+    ) -> dict[str, Any]:
+        try:
+            result = await plotting_service.create_plot(
+                plot_request_from_tool(
+                    sheet_id=sheet_id,
+                    plot_type=plot_type,
+                    x=x,
+                    y=y,
+                    title=title,
+                    theme=theme,
                 )
             )
             return ToolEnvelope.success(result).model_dump(mode="json")

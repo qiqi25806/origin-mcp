@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import threading
 import time
@@ -10,10 +11,23 @@ from origin_mcp.adapters.base import (
     AdapterObject,
     AdapterSession,
     AdapterStatus,
+    CreatedGraph,
     ImportedSheet,
 )
-from origin_mcp.models import ObjectType
+from origin_mcp.models import ObjectType, PlotType
 from origin_mcp.errors import ErrorCode, OriginMCPError
+
+
+@dataclass(frozen=True, slots=True)
+class FakeCreatedPlot:
+    sheet_name: str
+    plot_type: PlotType
+    x: str | None
+    y: list[str]
+    title: str | None
+    graph_name: str
+    layer_name: str
+    plot_names: list[str]
 
 
 class FakeOriginAdapter:
@@ -36,6 +50,8 @@ class FakeOriginAdapter:
         self.close_calls: list[bool] = []
         self.imported_frames: list[pd.DataFrame] = []
         self.imported_names: list[tuple[str, str]] = []
+        self.sheet_columns_by_name: dict[str, list[str]] = {}
+        self.created_plots: list[FakeCreatedPlot] = []
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -83,6 +99,9 @@ class FakeOriginAdapter:
         origin_sheet_name = sheet_name or "Sheet1"
         self.imported_frames.append(frame)
         self.imported_names.append((book_name, sheet_name))
+        self.sheet_columns_by_name[origin_sheet_name] = [
+            str(column) for column in frame.columns
+        ]
         self.objects.extend(
             (
                 AdapterObject(ObjectType.BOOK, origin_book_name),
@@ -95,6 +114,61 @@ class FakeOriginAdapter:
         )
         self.dirty = True
         return ImportedSheet(origin_book_name, origin_sheet_name)
+
+    def sheet_columns(self, sheet_name: str) -> list[str]:
+        self._require_alive()
+        try:
+            return list(self.sheet_columns_by_name[sheet_name])
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin worksheet not found: {sheet_name}",
+            ) from exc
+
+    def create_plot(
+        self,
+        sheet_name: str,
+        plot_type: PlotType,
+        x: str | None,
+        y: list[str],
+        title: str | None,
+    ) -> CreatedGraph:
+        self._require_alive()
+        if sheet_name not in self.sheet_columns_by_name:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin worksheet not found: {sheet_name}",
+            )
+        graph_number = len(self.created_plots) + 1
+        graph_name = f"Graph{graph_number}"
+        layer_name = f"Layer{graph_number}"
+        first_plot = sum(len(item.plot_names) for item in self.created_plots) + 1
+        plot_names = [
+            f"Plot{index}" for index in range(first_plot, first_plot + len(y))
+        ]
+        created = FakeCreatedPlot(
+            sheet_name=sheet_name,
+            plot_type=plot_type,
+            x=x,
+            y=list(y),
+            title=title,
+            graph_name=graph_name,
+            layer_name=layer_name,
+            plot_names=plot_names,
+        )
+        self.created_plots.append(created)
+        self.objects.extend(
+            [
+                AdapterObject(ObjectType.GRAPH, graph_name),
+                AdapterObject(ObjectType.LAYER, layer_name, graph_name),
+            ]
+            + [
+                AdapterObject(ObjectType.PLOT, plot_name, layer_name)
+                for plot_name in plot_names
+            ]
+        )
+        self.dirty = True
+        return CreatedGraph(graph_name, layer_name, plot_names)
 
     def save(self, path: Path) -> None:
         self._require_alive()
@@ -118,6 +192,8 @@ class FakeOriginAdapter:
         self.objects.clear()
         self.imported_frames.clear()
         self.imported_names.clear()
+        self.sheet_columns_by_name.clear()
+        self.created_plots.clear()
 
     def probe(self) -> bool:
         self._require_alive()
