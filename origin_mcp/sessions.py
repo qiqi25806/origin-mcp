@@ -31,12 +31,27 @@ class SessionManager:
         self.registry = registry or ObjectRegistry()
         self._lock = asyncio.Lock()
         self._session: AdapterSession | None = None
+        self._cleanup_pending = False
 
     async def start(self) -> AdapterSession:
-        return await self._run(
-            lambda: self.adapter.start(self.visible),
-            on_success=self._adopt_session,
-        )
+        if self._session is not None or self._cleanup_pending:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin session cleanup is required before starting another session",
+            )
+        try:
+            return await self._run(
+                lambda: self.adapter.start(self.visible),
+                on_success=self._adopt_session,
+            )
+        except OriginMCPError as exc:
+            if exc.code is not ErrorCode.OPERATION_TIMEOUT:
+                self._cleanup_pending = True
+                try:
+                    await self._run(self.adapter.status)
+                except OriginMCPError:
+                    pass
+            raise
 
     async def status(self) -> AdapterStatus:
         self._require_session()
@@ -47,7 +62,19 @@ class SessionManager:
         action: CloseAction,
         save_path: Path | None = None,
     ) -> None:
-        self._require_session()
+        if self._session is None:
+            if not self._cleanup_pending:
+                self._require_session()
+            if action is not CloseAction.DISCARD:
+                raise OriginMCPError(
+                    ErrorCode.SESSION_UNAVAILABLE,
+                    "Only discard cleanup is available for an incomplete session start",
+                )
+            await self._run(
+                lambda: self.adapter.close(discard=True),
+                on_success=self._complete_close,
+            )
+            return
         status = await self.status()
         if action is CloseAction.CANCEL:
             if status.dirty:
@@ -78,6 +105,7 @@ class SessionManager:
         raise NotImplementedError
 
     async def run(self, operation: Callable[[], T]) -> T:
+        self._require_session()
         return await self._run(operation)
 
     async def _run(
@@ -132,13 +160,23 @@ class SessionManager:
         worker.add_done_callback(finish)
 
     def _reconcile_result(self, result: object) -> None:
-        if isinstance(result, AdapterStatus) and not result.alive:
-            self._invalidate_current_session()
+        if not isinstance(result, AdapterStatus):
+            return
+        if not result.alive:
+            self._invalidate_session_registry()
+        if result.owned:
+            self._cleanup_pending = not result.alive or self._session is None
+            return
+        self._cleanup_pending = False
+        if not result.alive:
+            self._session = None
 
     def _adopt_session(self, session: AdapterSession) -> None:
         self._session = session
+        self._cleanup_pending = False
 
     def _complete_close(self, _result: None) -> None:
+        self._cleanup_pending = False
         self._invalidate_current_session()
 
     def _require_session(self) -> AdapterSession:
@@ -150,6 +188,9 @@ class SessionManager:
         return self._session
 
     def _invalidate_current_session(self) -> None:
+        self._invalidate_session_registry()
+        self._session = None
+
+    def _invalidate_session_registry(self) -> None:
         if self._session is not None:
             self.registry.invalidate_session(self._session.session_id)
-            self._session = None

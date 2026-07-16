@@ -233,6 +233,7 @@ async def test_dead_adapter_status_invalidates_the_session_registry() -> None:
     session = await manager.start()
     book = registry.register(session.session_id, ObjectType.BOOK, "Book1")
     adapter.alive = False
+    adapter.owns_instance = False
 
     status = await manager.status()
 
@@ -243,6 +244,78 @@ async def test_dead_adapter_status_invalidates_the_session_registry() -> None:
     with pytest.raises(OriginMCPError) as stale_session:
         await manager.status()
     assert stale_session.value.code is ErrorCode.SESSION_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_unresponsive_owned_session_can_be_discarded_then_restarted() -> None:
+    adapter = FakeOriginAdapter()
+    registry = ObjectRegistry()
+    manager = SessionManager(
+        adapter,
+        visible=True,
+        timeout_seconds=2,
+        registry=registry,
+    )
+    session = await manager.start()
+    book = registry.register(session.session_id, ObjectType.BOOK, "Book1")
+    adapter.alive = False
+
+    status = await manager.status()
+
+    assert status.alive is False
+    with pytest.raises(OriginMCPError) as stale_object:
+        registry.get(book.object_id)
+    with pytest.raises(OriginMCPError) as pending_restart:
+        await manager.start()
+    with pytest.raises(OriginMCPError) as unavailable_operation:
+        await manager.run(adapter.probe)
+
+    assert stale_object.value.code is ErrorCode.OBJECT_NOT_FOUND
+    assert pending_restart.value.code is ErrorCode.ORIGIN_ERROR
+    assert unavailable_operation.value.code is ErrorCode.SESSION_UNAVAILABLE
+
+    await manager.close(CloseAction.DISCARD)
+    restarted = await manager.start()
+
+    assert adapter.close_calls == [True]
+    assert restarted.session_id == "session-002"
+
+
+@pytest.mark.asyncio
+async def test_failed_start_with_residual_ownership_can_be_cleaned_up() -> None:
+    class ResidualOwnershipAdapter(FakeOriginAdapter):
+        fail_next_start = True
+
+        def start(self, visible: bool) -> AdapterSession:
+            if self.fail_next_start:
+                self.fail_next_start = False
+                self.owns_instance = True
+                self.alive = True
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin failed to start and cleanup failed",
+                )
+            return super().start(visible)
+
+    adapter = ResidualOwnershipAdapter()
+    manager = SessionManager(adapter, visible=True, timeout_seconds=2)
+
+    with pytest.raises(OriginMCPError) as start_error:
+        await manager.start()
+    with pytest.raises(OriginMCPError) as pending_restart:
+        await manager.start()
+    with pytest.raises(OriginMCPError) as unavailable_operation:
+        await manager.run(adapter.probe)
+
+    assert start_error.value.code is ErrorCode.ORIGIN_ERROR
+    assert pending_restart.value.code is ErrorCode.ORIGIN_ERROR
+    assert unavailable_operation.value.code is ErrorCode.SESSION_UNAVAILABLE
+
+    await manager.close(CloseAction.DISCARD)
+    restarted = await manager.start()
+
+    assert adapter.close_calls == [True]
+    assert restarted.session_id == "session-001"
 
 
 def test_fake_adapter_tracks_lifecycle_and_project_state(tmp_path) -> None:

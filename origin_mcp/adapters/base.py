@@ -21,6 +21,7 @@ class AdapterStatus:
     visible: bool
     project_path: Path | None
     dirty: bool
+    owned: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -75,6 +75,7 @@ class OriginProAdapter:
             visible=self._visible,
             project_path=self._project_path,
             dirty=self._dirty,
+            owned=self._owns_instance,
         )
 
     def list_objects(self) -> list[AdapterObject]:

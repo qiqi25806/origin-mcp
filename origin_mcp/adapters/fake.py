@@ -17,6 +17,7 @@ class FakeOriginAdapter:
         version: str = "2026",
     ) -> None:
         self.alive = False
+        self.owns_instance = False
         self.dirty = dirty
         self.operation_delay = operation_delay
         self.version = version
@@ -31,12 +32,13 @@ class FakeOriginAdapter:
         self._session_number = 0
 
     def start(self, visible: bool) -> AdapterSession:
-        if self.alive:
+        if self.owns_instance:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
                 "Origin session is already running",
             )
         self._session_number += 1
+        self.owns_instance = True
         self.alive = True
         self.visible = visible
         return AdapterSession(
@@ -52,6 +54,7 @@ class FakeOriginAdapter:
             visible=self.visible,
             project_path=self.project_path,
             dirty=self.dirty,
+            owned=self.owns_instance,
         )
 
     def list_objects(self) -> list[AdapterObject]:
@@ -66,13 +69,14 @@ class FakeOriginAdapter:
         self.dirty = False
 
     def close(self, discard: bool) -> None:
-        self._require_alive()
+        self._require_owned_instance()
         if self.dirty and not discard:
             raise OriginMCPError(
                 ErrorCode.SESSION_DIRTY,
                 "Origin session contains unsaved changes",
             )
         self.close_calls.append(discard)
+        self.owns_instance = False
         self.alive = False
         self.dirty = False
         self.project_path = None
@@ -96,6 +100,13 @@ class FakeOriginAdapter:
 
     def _require_alive(self) -> None:
         if not self.alive:
+            raise OriginMCPError(
+                ErrorCode.SESSION_UNAVAILABLE,
+                "Origin session is unavailable",
+            )
+
+    def _require_owned_instance(self) -> None:
+        if not self.owns_instance:
             raise OriginMCPError(
                 ErrorCode.SESSION_UNAVAILABLE,
                 "Origin session is unavailable",
