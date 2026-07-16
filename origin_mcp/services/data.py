@@ -1,13 +1,28 @@
 from __future__ import annotations
 
 from pathlib import Path
+from zipfile import BadZipFile, LargeZipFile
 
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field
+from openpyxl.utils.exceptions import InvalidFileException
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from origin_mcp.errors import ErrorCode, OriginMCPError
 from origin_mcp.models import ObjectType
 from origin_mcp.sessions import SessionManager
+
+
+# pandas reports parser/worksheet errors as ValueError (including its parser
+# subclasses); openpyxl and zipfile expose the additional format errors below.
+_DATA_PARSE_EXCEPTIONS = (
+    BadZipFile,
+    ImportError,
+    InvalidFileException,
+    LargeZipFile,
+    OSError,
+    UnicodeError,
+    ValueError,
+)
 
 
 class ImportRequest(BaseModel):
@@ -28,6 +43,35 @@ class ImportResult(BaseModel):
     row_count: int
     x: str | None
     y: list[str] = Field(default_factory=list)
+
+
+def import_request_from_tool(
+    *,
+    path: Path,
+    worksheet: str | int | None,
+    header_row: int,
+    columns: list[str] | None,
+    x: str | None,
+    y: list[str] | None,
+) -> ImportRequest:
+    try:
+        return ImportRequest(
+            path=path,
+            worksheet=worksheet,
+            header_row=header_row,
+            columns=columns,
+            x=x,
+            y=[] if y is None else y,
+        )
+    except ValidationError as exc:
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors()
+        )
+        raise OriginMCPError(
+            ErrorCode.INVALID_PARAMETER,
+            f"Invalid import request: {details}",
+        ) from exc
 
 
 class DataService:
@@ -96,7 +140,7 @@ class DataService:
                     sheet_name=worksheet,
                     header=request.header_row,
                 ).copy(deep=True)
-        except (ImportError, OSError, UnicodeError, ValueError) as exc:
+        except _DATA_PARSE_EXCEPTIONS as exc:
             raise OriginMCPError(
                 ErrorCode.INVALID_PARAMETER,
                 f"Unable to read data from {source}: {exc}",
@@ -124,6 +168,16 @@ class DataService:
         x: str | None,
         y: list[str],
     ) -> None:
+        if len(set(y)) != len(y):
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Column roles contain duplicate Y columns",
+            )
+        if x is not None and x in y:
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                f"Column {x} cannot be designated as both X and Y",
+            )
         roles = ([x] if x is not None else []) + list(y)
         missing = [column for column in roles if column not in frame.columns]
         if missing:

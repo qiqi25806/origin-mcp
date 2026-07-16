@@ -141,6 +141,87 @@ async def test_import_data_tool_returns_structured_result(
 
 
 @pytest.mark.asyncio
+async def test_import_data_tool_maps_corrupt_xlsx_to_failure_envelope(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "corrupt.xlsx"
+    source.write_bytes(b"PK\x03\x04broken")
+    before = source.read_bytes()
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool("origin_import_data", {"path": str(source)})
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+    assert source.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_arguments",
+    [
+        {"header_row": -1},
+        {"columns": []},
+    ],
+)
+async def test_import_data_tool_maps_request_validation_to_failure_envelope(
+    settings: Settings,
+    tmp_path: Path,
+    invalid_arguments: dict[str, object],
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force\n0,1\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), **invalid_arguments},
+        )
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "roles",
+    [
+        {"x": "Time", "y": ["Force", "Force"]},
+        {"x": "Time", "y": ["Time", "Force"]},
+    ],
+)
+async def test_import_data_tool_rejects_ambiguous_roles(
+    settings: Settings,
+    tmp_path: Path,
+    roles: dict[str, object],
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force\n0,1\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), **roles},
+        )
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
 async def test_unexpected_tool_exceptions_are_not_converted(
     settings: Settings,
 ) -> None:

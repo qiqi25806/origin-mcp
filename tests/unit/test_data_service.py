@@ -168,6 +168,24 @@ async def test_import_rejects_invalid_excel_worksheet(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_import_maps_corrupt_xlsx_to_invalid_parameter_and_preserves_source(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "corrupt.xlsx"
+    source.write_bytes(b"PK\x03\x04broken")
+    before = _sha256(source)
+    service, manager, adapter = await _started_service(tmp_path)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.import_data(ImportRequest(path=source))
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+    assert _sha256(source) == before
+    assert adapter.imported_frames == []
+    assert await manager.list_objects() == []
+
+
+@pytest.mark.asyncio
 async def test_import_adapter_failure_does_not_pollute_registry(
     tmp_path: Path,
 ) -> None:
@@ -200,6 +218,33 @@ async def test_import_rejects_input_outside_allowed_roots(tmp_path: Path) -> Non
         await service.import_data(ImportRequest(path=source))
 
     assert caught.value.code is ErrorCode.PATH_NOT_ALLOWED
+    assert adapter.imported_frames == []
+    assert await manager.list_objects() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("x", "y", "expected_message"),
+    [
+        ("Time", ["Force", "Force"], "duplicate Y"),
+        ("Time", ["Time", "Force"], "both X and Y"),
+    ],
+)
+async def test_import_rejects_ambiguous_column_roles_before_adapter_call(
+    tmp_path: Path,
+    x: str,
+    y: list[str],
+    expected_message: str,
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force\n0,1\n", encoding="utf-8")
+    service, manager, adapter = await _started_service(tmp_path)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.import_data(ImportRequest(path=source, x=x, y=y))
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+    assert expected_message in caught.value.message
     assert adapter.imported_frames == []
     assert await manager.list_objects() == []
 

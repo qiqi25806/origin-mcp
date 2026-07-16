@@ -96,6 +96,7 @@ class OriginProAdapter:
         sheet_name: str,
     ) -> ImportedSheet:
         self._require_responsive()
+        worksheet = None
         book = None
         try:
             worksheet = op.new_sheet("w", lname=book_name)
@@ -117,11 +118,10 @@ class OriginProAdapter:
                 )
                 worksheet.cols_axis(designations)
         except OriginMCPError:
-            if book is not None:
-                self._destroy_failed_import(book)
+            self._destroy_failed_import(book, worksheet)
             raise
         except _COM_EXCEPTIONS as exc:
-            cleanup_error = self._destroy_failed_import(book)
+            cleanup_error = self._destroy_failed_import(book, worksheet)
             message = f"Origin failed to import the data table: {exc}"
             if cleanup_error is not None:
                 message += f"; cleanup also failed: {cleanup_error}"
@@ -216,11 +216,15 @@ class OriginProAdapter:
         self._dirty = False
 
     @staticmethod
-    def _destroy_failed_import(book: object | None) -> BaseException | None:
-        if book is None:
+    def _destroy_failed_import(
+        book: object | None,
+        worksheet: object | None,
+    ) -> BaseException | None:
+        target = book if book is not None else worksheet
+        if target is None:
             return None
         try:
-            book.destroy()
+            target.destroy()
         except _COM_EXCEPTIONS as exc:
             return exc
         return None

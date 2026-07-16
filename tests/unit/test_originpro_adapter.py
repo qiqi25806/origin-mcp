@@ -81,6 +81,9 @@ class FakeWorksheet:
         self.from_df_calls: list[tuple[pd.DataFrame, bool]] = []
         self.axis_calls: list[str] = []
         self.from_df_error: BaseException | None = None
+        self.get_book_error: BaseException | None = None
+        self.destroy_error: BaseException | None = None
+        self.destroy_calls = 0
 
     def from_df(self, frame: pd.DataFrame, addindex: bool) -> None:
         self.from_df_calls.append((frame.copy(deep=True), addindex))
@@ -91,7 +94,14 @@ class FakeWorksheet:
         self.axis_calls.append(designation)
 
     def get_book(self) -> FakeBook:
+        if self.get_book_error is not None:
+            raise self.get_book_error
         return self.book
+
+    def destroy(self) -> None:
+        self.destroy_calls += 1
+        if self.destroy_error is not None:
+            raise self.destroy_error
 
 
 @pytest.fixture
@@ -293,3 +303,70 @@ def test_import_table_reports_com_error_during_failed_import_cleanup(
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert "cleanup also failed" in caught.value.message
     assert worksheet.book.destroy_calls == 1
+
+
+def test_import_table_destroys_created_worksheet_when_get_book_fails(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    created = FakeWorksheet("Book1")
+    unrelated = FakeWorksheet("Book2")
+    get_book_error = pywintypes.com_error(
+        -2147467259,
+        "get book failed",
+        None,
+        None,
+    )
+    created.get_book_error = get_book_error
+    origin_api.created_worksheets.extend((unrelated, created))
+    origin_api.new_sheet = lambda kind, lname="": created
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.import_table(
+            pd.DataFrame({"Time": [0], "Force": [1]}),
+            "Requested book",
+            "Requested sheet",
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is get_book_error
+    assert created.destroy_calls == 1
+    assert created.book.destroy_calls == 0
+    assert unrelated.destroy_calls == 0
+    assert unrelated.book.destroy_calls == 0
+
+
+def test_get_book_error_remains_primary_when_worksheet_cleanup_fails(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    created = FakeWorksheet("Book1")
+    get_book_error = pywintypes.com_error(
+        -2147467259,
+        "get book failed",
+        None,
+        None,
+    )
+    created.get_book_error = get_book_error
+    created.destroy_error = pywintypes.com_error(
+        -2147467259,
+        "worksheet cleanup failed",
+        None,
+        None,
+    )
+    origin_api.new_sheet = lambda kind, lname="": created
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.import_table(
+            pd.DataFrame({"Time": [0]}),
+            "Requested book",
+            "Requested sheet",
+        )
+
+    assert caught.value.__cause__ is get_book_error
+    assert "get book failed" in caught.value.message
+    assert "cleanup also failed" in caught.value.message
+    assert "worksheet cleanup failed" in caught.value.message
+    assert created.destroy_calls == 1

@@ -12,7 +12,7 @@ from origin_mcp.errors import OriginMCPError
 from origin_mcp.models import CloseAction, ObjectType, SessionInfo, ToolEnvelope
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
-from origin_mcp.services.data import DataService, ImportRequest
+from origin_mcp.services.data import DataService, import_request_from_tool
 from origin_mcp.sessions import SessionManager
 
 
@@ -105,13 +105,13 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     ) -> dict[str, Any]:
         try:
             result = await data_service.import_data(
-                ImportRequest(
+                import_request_from_tool(
                     path=Path(path),
                     worksheet=worksheet,
                     header_row=header_row,
                     columns=columns,
                     x=x,
-                    y=[] if y is None else y,
+                    y=y,
                 )
             )
             return ToolEnvelope.success(result).model_dump(mode="json")
