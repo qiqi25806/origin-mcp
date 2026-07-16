@@ -1,0 +1,12 @@
+[origin]
+visible = true
+operation_timeout_seconds = 120
+
+[files]
+allowed_roots = [
+  "D:/PhD/codex-project/balance-forece_person-reader"
+]
+overwrite_by_default = false
+
+[templates]
+directory = "D:/PhD/codex-project/balance-forece_person-reader/origin_templates"
