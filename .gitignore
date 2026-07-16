@@ -11,6 +11,7 @@ venv/
 env/
 .env
 origin-mcp.toml
+.worktrees/
 
 # IDE and operating-system files
 .idea/

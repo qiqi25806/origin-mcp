@@ -204,7 +204,7 @@ Start visible Origin; import the CSV fixture; create a line-symbol graph; run Sa
 
 - [ ] **Step 2: Verify RED**
 
-Run: `$env:ORIGIN_MCP_RUN_INTEGRATION='1'; conda run -n origin-mcp pytest tests/integration/test_origin_phase1_acceptance.py -v -s`.
+Run: `$env:ORIGIN_MCP_RUN_INTEGRATION='1'; & 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/integration/test_origin_phase1_acceptance.py -v -s`.
 
 Expected: FAIL at the first production-adapter discrepancy.
 
@@ -217,9 +217,9 @@ For each observed Origin error, first add a focused failing unit or integration 
 Both guides document all analysis parameters, fit result fields, template metadata, failure behavior, and examples. Run:
 
 ```powershell
-conda run -n origin-mcp pytest tests/unit tests/mcp -v
+& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit tests/mcp -v
 $env:ORIGIN_MCP_RUN_INTEGRATION='1'
-conda run -n origin-mcp pytest tests/integration -v -s
+& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/integration -v -s
 git diff --check
 ```
 

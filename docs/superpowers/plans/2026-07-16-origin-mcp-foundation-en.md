@@ -97,9 +97,9 @@ Run: `pytest tests/unit/test_environment_contract.py -v`
 
 Expected: PASS.
 
-Run: `conda env create -f environment.yml` or, when the environment already exists, `conda env update -n origin-mcp -f environment.yml --prune`.
+Run: `& 'E:\Anaconda\Scripts\conda.exe' env create -f environment.yml` or, when the environment already exists, `& 'E:\Anaconda\Scripts\conda.exe' env update -n origin-mcp -f environment.yml --prune`.
 
-Expected: `conda run -n origin-mcp python -c "import mcp, originpro, origin_mcp"` exits 0.
+Expected: `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -c "import mcp, originpro, origin_mcp"` exits 0.
 
 - [ ] **Step 5: Commit**
 
@@ -367,7 +367,7 @@ def test_starts_visible_independent_origin_and_closes() -> None:
 
 - [ ] **Step 2: Verify RED with integration enabled**
 
-Run: `$env:ORIGIN_MCP_RUN_INTEGRATION='1'; conda run -n origin-mcp pytest tests/integration/test_origin_lifecycle.py -v`
+Run: `$env:ORIGIN_MCP_RUN_INTEGRATION='1'; & 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/integration/test_origin_lifecycle.py -v`
 
 Expected: FAIL because `OriginProAdapter` is missing.
 
@@ -377,7 +377,7 @@ Import `originpro as op` only inside this module. `start()` calls `op.set_show(v
 
 - [ ] **Step 4: Verify GREEN and unit regression**
 
-Run the enabled integration command again, then `conda run -n origin-mcp pytest tests/unit -v`.
+Run the enabled integration command again, then `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit -v`.
 
 Expected: integration PASS and all unit tests PASS.
 
@@ -431,7 +431,7 @@ Create `FastMCP("Origin MCP", json_response=True)`. Register four typed async to
 
 Run: `pytest tests/mcp/test_session_tools.py -v`.
 
-Run: `conda run -n origin-mcp python -m origin_mcp.server` through an MCP client subprocess test and assert `initialize` plus `tools/list` succeeds.
+Run: `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -m origin_mcp.server` through an MCP client subprocess test and assert `initialize` plus `tools/list` succeeds.
 
 Expected: tests PASS and the tool list contains exactly the four foundation tools.
 
@@ -474,13 +474,13 @@ Expected: FAIL because paired docs do not exist.
 
 - [ ] **Step 3: Write both language versions**
 
-Both versions must include: Anaconda prerequisite; `conda env create -f environment.yml`; `conda run -n origin-mcp origin-mcp`; the example TOML copy command; the four available tools; `ORIGIN_MCP_RUN_INTEGRATION=1`; and the note that `conda` was not discoverable on PATH during planning and must be located or installed before execution.
+Both versions must include: the fixed Anaconda root `E:\Anaconda`; the interactive activation command `%windir%\System32\cmd.exe "/K" E:\Anaconda\Scripts\activate.bat E:\Anaconda`; absolute-path automation commands using `E:\Anaconda\Scripts\conda.exe`; the example TOML copy command; the four available tools; and `ORIGIN_MCP_RUN_INTEGRATION=1`.
 
 - [ ] **Step 4: Run complete foundation verification**
 
-Run: `conda run -n origin-mcp pytest tests/unit tests/mcp -v`.
+Run: `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit tests/mcp -v`.
 
-Run: `$env:ORIGIN_MCP_RUN_INTEGRATION='1'; conda run -n origin-mcp pytest tests/integration/test_origin_lifecycle.py -v`.
+Run: `$env:ORIGIN_MCP_RUN_INTEGRATION='1'; & 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/integration/test_origin_lifecycle.py -v`.
 
 Expected: all foundation tests PASS; Origin starts visibly and closes explicitly.
 

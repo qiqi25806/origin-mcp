@@ -145,9 +145,9 @@ git commit -m "feat: expose Origin analysis and template tools"
 - [ ] **步骤 4：同时编写中英文分析模板指南并运行最终验证。**
 
 ```powershell
-conda run -n origin-mcp pytest tests/unit tests/mcp -v
+& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit tests/mcp -v
 $env:ORIGIN_MCP_RUN_INTEGRATION='1'
-conda run -n origin-mcp pytest tests/integration -v -s
+& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/integration -v -s
 git diff --check
 ```
 

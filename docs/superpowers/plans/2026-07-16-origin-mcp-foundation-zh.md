@@ -78,9 +78,9 @@ dependencies:
 
 预期：PASS。
 
-运行：`conda env create -f environment.yml`；已有环境时运行 `conda env update -n origin-mcp -f environment.yml --prune`。
+运行：`& 'E:\Anaconda\Scripts\conda.exe' env create -f environment.yml`；已有环境时运行 `& 'E:\Anaconda\Scripts\conda.exe' env update -n origin-mcp -f environment.yml --prune`。
 
-预期：`conda run -n origin-mcp python -c "import mcp, originpro, origin_mcp"` 返回 0。
+预期：`& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -c "import mcp, originpro, origin_mcp"` 返回 0。
 
 - [ ] **步骤 5：提交**
 
@@ -238,14 +238,14 @@ git commit -m "feat: expose Origin session MCP tools"
 
 - [ ] **步骤 2：运行测试，确认 RED。**
 
-- [ ] **步骤 3：同时编写中英文版本。** 必须包含 Anaconda 前置条件、环境创建/更新命令、示例配置复制方式、四个工具、集成测试开关，以及规划阶段未在 PATH 找到 `conda`、执行前必须定位或安装的说明。
+- [ ] **步骤 3：同时编写中英文版本。** 必须包含固定 Anaconda 根目录 `E:\Anaconda`、交互式激活命令 `%windir%\System32\cmd.exe "/K" E:\Anaconda\Scripts\activate.bat E:\Anaconda`、使用 `E:\Anaconda\Scripts\conda.exe` 绝对路径的自动化命令、示例配置复制方式、四个工具和集成测试开关。
 
 - [ ] **步骤 4：运行完整基础验证。**
 
 ```powershell
-conda run -n origin-mcp pytest tests/unit tests/mcp -v
+& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit tests/mcp -v
 $env:ORIGIN_MCP_RUN_INTEGRATION='1'
-conda run -n origin-mcp pytest tests/integration/test_origin_lifecycle.py -v
+& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/integration/test_origin_lifecycle.py -v
 ```
 
 预期：全部基础测试通过，Origin 可见启动并明确关闭。

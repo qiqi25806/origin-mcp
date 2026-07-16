@@ -227,7 +227,7 @@ Use exact Origin short names stored in the registry; add cleanup for pages creat
 
 - [ ] **Step 4: Write paired docs and run full verification**
 
-Both docs describe import schemas, plot types, inspection, style patches, save/export formats, and overwrite examples. Run `conda run -n origin-mcp pytest tests/unit tests/mcp -v`, then the enabled integration workflow.
+Both docs describe import schemas, plot types, inspection, style patches, save/export formats, and overwrite examples. Run `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit tests/mcp -v`, then the enabled integration workflow.
 
 Expected: all tests PASS and all four exports are non-empty.
 
