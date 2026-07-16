@@ -21,6 +21,7 @@ FOUNDATION_TOOLS = {
     "origin_list_objects",
     "origin_import_data",
     "origin_create_plot",
+    "origin_inspect_graph",
 }
 CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
 WORKTREE = Path(__file__).resolve().parents[2]
@@ -244,6 +245,86 @@ async def test_create_plot_tool_returns_stable_domain_failure(
 
     assert result.structuredContent["ok"] is False
     assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
+async def test_inspect_graph_tool_schema_and_structured_result(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "inspection.csv"
+    source.write_text("X,Y\n0,1\n1,\n2,5\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["origin_inspect_graph"].inputSchema
+        assert schema["required"] == ["graph_id"]
+        assert set(schema["properties"]) == {"graph_id"}
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "X", "y": ["Y"]},
+        )
+        plotted = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "line",
+                "x": "X",
+                "y": ["Y"],
+            },
+        )
+        result = await client.call_tool(
+            "origin_inspect_graph",
+            {"graph_id": plotted.structuredContent["data"]["graph_id"]},
+        )
+
+    assert result.structuredContent["ok"] is True
+    assert result.structuredContent["warnings"] == []
+    assert result.structuredContent["origin_messages"] == []
+    assert result.structuredContent["error"] is None
+    data = result.structuredContent["data"]
+    assert data["graph_id"] == "graph-001"
+    assert data["origin_name"] == "Graph1"
+    assert data["layers"][0]["layer_id"] == "layer-001"
+    plot = data["layers"][0]["plots"][0]
+    assert plot["binding"] == {
+        "plot_id": "plot-001",
+        "sheet_id": "sheet-001",
+        "x": "X",
+        "y": "Y",
+    }
+    assert plot["style"] == {
+        "color": [31, 119, 180],
+        "symbol_kind": 3,
+        "symbol_size": 8.0,
+        "transparency": 0.0,
+    }
+    assert plot["statistics"]["point_count"] == 3
+    assert plot["statistics"]["missing_count"] == 1
+    assert plot["statistics"]["standard_deviation"] == pytest.approx(8**0.5)
+
+
+@pytest.mark.asyncio
+async def test_inspect_graph_tool_returns_stable_object_failure(
+    settings: Settings,
+) -> None:
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool(
+            "origin_inspect_graph",
+            {"graph_id": "graph-999"},
+        )
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "OBJECT_NOT_FOUND"
 
 
 @pytest.mark.asyncio

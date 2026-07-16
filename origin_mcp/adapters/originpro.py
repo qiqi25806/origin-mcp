@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import dataclass
 from uuid import uuid4
 
 import pandas as pd
@@ -8,7 +9,12 @@ import originpro as op
 import pywintypes
 
 from origin_mcp.adapters.base import (
+    AdapterAxisInspection,
+    AdapterGraphInspection,
+    AdapterLayerInspection,
     AdapterObject,
+    AdapterPlotInspection,
+    AdapterPlotStyle,
     AdapterSession,
     AdapterStatus,
     CreatedGraph,
@@ -19,6 +25,22 @@ from origin_mcp.models import PlotType
 
 
 _COM_EXCEPTIONS = (OSError, RuntimeError, pywintypes.com_error)
+_INSPECTION_EXCEPTIONS = _COM_EXCEPTIONS + (AttributeError, TypeError, ValueError)
+
+
+@dataclass(frozen=True, slots=True)
+class _PlotBinding:
+    plot_name: str
+    book_name: str | None
+    sheet_name: str
+    x: str | None
+    y: str
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphBinding:
+    layer_name: str
+    plots: list[_PlotBinding]
 
 
 class OriginProAdapter:
@@ -42,6 +64,7 @@ class OriginProAdapter:
         self._visible = False
         self._project_path: Path | None = None
         self._dirty = False
+        self._graph_bindings: dict[str, _GraphBinding] = {}
 
     def start(self, visible: bool) -> AdapterSession:
         if self._owns_instance:
@@ -148,9 +171,13 @@ class OriginProAdapter:
             sheet_name=worksheet.name,
         )
 
-    def sheet_columns(self, sheet_name: str) -> list[str]:
+    def sheet_columns(
+        self,
+        sheet_name: str,
+        book_name: str | None = None,
+    ) -> list[str]:
         self._require_responsive()
-        worksheet = self._find_worksheet(sheet_name)
+        worksheet = self._find_worksheet(sheet_name, book_name)
         try:
             return [str(column) for column in worksheet.get_labels("L")]
         except _COM_EXCEPTIONS as exc:
@@ -166,9 +193,10 @@ class OriginProAdapter:
         x: str | None,
         y: list[str],
         title: str | None,
+        book_name: str | None = None,
     ) -> CreatedGraph:
         self._require_responsive()
-        worksheet = self._find_worksheet(sheet_name)
+        worksheet = self._find_worksheet(sheet_name, book_name)
         template, plot_code = self.PLOT_SPECS[plot_type]
         graph = None
         try:
@@ -224,7 +252,119 @@ class OriginProAdapter:
             raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from exc
 
         self._mark_dirty()
+        self._graph_bindings[created.graph_name] = _GraphBinding(
+            layer_name=created.layer_name,
+            plots=[
+                _PlotBinding(
+                    plot_name=plot_name,
+                    book_name=book_name,
+                    sheet_name=sheet_name,
+                    x=x,
+                    y=column,
+                )
+                for plot_name, column in zip(
+                    created.plot_names,
+                    y,
+                    strict=True,
+                )
+            ],
+        )
         return created
+
+    def inspect_graph(self, graph_name: str) -> AdapterGraphInspection:
+        self._require_responsive()
+        try:
+            graph = op.find_graph(graph_name)
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to resolve graph {graph_name}: {exc}",
+            ) from exc
+        if graph is None:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            )
+        try:
+            recorded = self._graph_bindings[graph_name]
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph binding not found: {graph_name}",
+            ) from exc
+
+        try:
+            layers = []
+            for layer in graph:
+                actual_plots = layer.plot_list()
+                plots = []
+                for actual_plot in actual_plots:
+                    binding = next(
+                        (
+                            item
+                            for item in recorded.plots
+                            if item.plot_name == actual_plot.name
+                            and recorded.layer_name == layer.name
+                        ),
+                        None,
+                    )
+                    if binding is None:
+                        raise OriginMCPError(
+                            ErrorCode.ORIGIN_ERROR,
+                            "Origin graph structure does not match its recorded bindings",
+                        )
+                    worksheet = self._find_worksheet(
+                        binding.sheet_name,
+                        binding.book_name,
+                    )
+                    columns = [str(item) for item in worksheet.get_labels("L")]
+                    if binding.y not in columns or (
+                        binding.x is not None and binding.x not in columns
+                    ):
+                        raise OriginMCPError(
+                            ErrorCode.OBJECT_NOT_FOUND,
+                            f"Origin source binding not found for plot {binding.plot_name}",
+                        )
+                    plots.append(
+                        AdapterPlotInspection(
+                            plot_name=actual_plot.name,
+                            book_name=binding.book_name,
+                            sheet_name=binding.sheet_name,
+                            x=binding.x,
+                            y=binding.y,
+                            y_values=list(worksheet.to_list(binding.y)),
+                            style=AdapterPlotStyle(
+                                color=tuple(actual_plot.color),
+                                symbol_kind=int(actual_plot.symbol_kind),
+                                symbol_size=float(actual_plot.symbol_size),
+                                transparency=float(actual_plot.transparency),
+                            ),
+                        )
+                    )
+                x_axis = layer.axis("x")
+                y_axis = layer.axis("y")
+                layers.append(
+                    AdapterLayerInspection(
+                        layer_name=layer.name,
+                        x_axis=AdapterAxisInspection(
+                            limits=tuple(float(value) for value in x_axis.limits),
+                            scale=int(x_axis.scale),
+                        ),
+                        y_axis=AdapterAxisInspection(
+                            limits=tuple(float(value) for value in y_axis.limits),
+                            scale=int(y_axis.scale),
+                        ),
+                        plots=plots,
+                    )
+                )
+            return AdapterGraphInspection(graph_name=graph.name, layers=layers)
+        except OriginMCPError:
+            raise
+        except _INSPECTION_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to inspect graph {graph_name}: {exc}",
+            ) from exc
 
     def save(self, path: Path) -> None:
         self._require_responsive()
@@ -307,20 +447,24 @@ class OriginProAdapter:
         self._visible = False
         self._project_path = None
         self._dirty = False
+        self._graph_bindings.clear()
 
     @staticmethod
-    def _find_worksheet(sheet_name: str):
+    def _find_worksheet(sheet_name: str, book_name: str | None = None):
+        source_range = (
+            sheet_name if book_name is None else f"[{book_name}]{sheet_name}"
+        )
         try:
-            worksheet = op.find_sheet("w", sheet_name)
+            worksheet = op.find_sheet("w", source_range)
         except _COM_EXCEPTIONS as exc:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
-                f"Origin failed to resolve worksheet {sheet_name}: {exc}",
+                f"Origin failed to resolve worksheet {source_range}: {exc}",
             ) from exc
         if worksheet is None:
             raise OriginMCPError(
                 ErrorCode.OBJECT_NOT_FOUND,
-                f"Origin worksheet not found: {sheet_name}",
+                f"Origin worksheet not found: {source_range}",
             )
         return worksheet
 

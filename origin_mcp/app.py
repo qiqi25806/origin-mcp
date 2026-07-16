@@ -19,6 +19,7 @@ from origin_mcp.models import (
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 from origin_mcp.services.data import DataService, import_request_from_tool
+from origin_mcp.services.inspection import InspectionService
 from origin_mcp.services.plotting import PlottingService, plot_request_from_tool
 from origin_mcp.sessions import SessionManager
 
@@ -39,6 +40,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     start_lock = asyncio.Lock()
     data_service = DataService(manager)
     plotting_service = PlottingService(manager)
+    inspection_service = InspectionService(manager)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -146,6 +148,14 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
                     theme=theme,
                 )
             )
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_inspect_graph")
+    async def origin_inspect_graph(graph_id: str) -> dict[str, Any]:
+        try:
+            result = await inspection_service.inspect_graph(graph_id)
             return ToolEnvelope.success(result).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()

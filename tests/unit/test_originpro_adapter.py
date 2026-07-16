@@ -28,6 +28,8 @@ class FakeOriginProAPI:
         self.find_sheet_calls: list[tuple[str, str]] = []
         self.created_graphs: list[FakeGraph] = []
         self.new_graph_calls: list[str] = []
+        self.graphs: dict[str, FakeGraph] = {}
+        self.find_graph_calls: list[str] = []
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
@@ -74,7 +76,12 @@ class FakeOriginProAPI:
         self.new_graph_calls.append(template)
         graph = FakeGraph(f"Graph{len(self.created_graphs) + 1}")
         self.created_graphs.append(graph)
+        self.graphs[graph.name] = graph
         return graph
+
+    def find_graph(self, name: str):
+        self.find_graph_calls.append(name)
+        return self.graphs.get(name)
 
 
 class FakeBook:
@@ -100,11 +107,16 @@ class FakeWorksheet:
         self.destroy_error: BaseException | None = None
         self.destroy_calls = 0
         self.labels = ["Time", "Force", "Aux"]
+        self.values: dict[str, list[object]] = {}
 
     def from_df(self, frame: pd.DataFrame, addindex: bool) -> None:
         self.from_df_calls.append((frame.copy(deep=True), addindex))
         if self.from_df_error is not None:
             raise self.from_df_error
+        self.labels = [str(column) for column in frame.columns]
+        self.values = {
+            str(column): frame[column].tolist() for column in frame.columns
+        }
 
     def cols_axis(self, designation: str) -> None:
         self.axis_calls.append(designation)
@@ -123,10 +135,23 @@ class FakeWorksheet:
         assert kind == "L"
         return list(self.labels)
 
+    def to_list(self, column: str) -> list[object]:
+        return list(self.values[column])
+
 
 class FakePlot:
     def __init__(self, name: str) -> None:
         self.name = name
+        self.color = (12, 34, 56)
+        self.symbol_kind = 4
+        self.symbol_size = 7.5
+        self.transparency = 15.0
+
+
+class FakeAxis:
+    def __init__(self, limits: tuple[float, float, float], scale: int) -> None:
+        self.limits = limits
+        self.scale = scale
 
 
 class FakeGraphLayer:
@@ -135,6 +160,11 @@ class FakeGraphLayer:
         self.add_plot_calls: list[dict[str, object]] = []
         self.add_plot_error: BaseException | None = None
         self.rescale_calls = 0
+        self.plots: list[FakePlot] = []
+        self.axes = {
+            "x": FakeAxis((0.0, 2.0, 1.0), 1),
+            "y": FakeAxis((1.0, 5.0, 2.0), 1),
+        }
 
     def add_plot(self, worksheet, *, coly, type, **kwargs):
         self.add_plot_calls.append(
@@ -142,10 +172,18 @@ class FakeGraphLayer:
         )
         if self.add_plot_error is not None:
             raise self.add_plot_error
-        return FakePlot(f"Plot{len(self.add_plot_calls)}")
+        plot = FakePlot(f"Plot{len(self.add_plot_calls)}")
+        self.plots.append(plot)
+        return plot
 
     def rescale(self) -> None:
         self.rescale_calls += 1
+
+    def plot_list(self) -> list[FakePlot]:
+        return list(self.plots)
+
+    def axis(self, name: str) -> FakeAxis:
+        return self.axes[name]
 
 
 class FakeGraph:
@@ -160,6 +198,9 @@ class FakeGraph:
     def __getitem__(self, index: int) -> FakeGraphLayer:
         assert index == 0
         return self.layer
+
+    def __iter__(self):
+        yield self.layer
 
     @property
     def lname(self) -> str:
@@ -471,6 +512,35 @@ def test_sheet_columns_uses_exact_registered_short_name(
     assert origin_api.find_sheet_calls == [("w", "SourceSheet")]
 
 
+def test_sheet_access_uses_book_qualified_origin_range(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.labels = ["X", "Y"]
+    worksheet.values = {"X": [0, 1], "Y": [1, 3]}
+    origin_api.worksheets["[Book1]Data"] = worksheet
+
+    assert adapter.sheet_columns("Data", book_name="Book1") == ["X", "Y"]
+    adapter.create_plot(
+        "Data",
+        PlotType.LINE,
+        "X",
+        ["Y"],
+        None,
+        book_name="Book1",
+    )
+    inspected = adapter.inspect_graph("Graph1")
+
+    assert origin_api.find_sheet_calls == [
+        ("w", "[Book1]Data"),
+        ("w", "[Book1]Data"),
+        ("w", "[Book1]Data"),
+    ]
+    assert inspected.layers[0].plots[0].book_name == "Book1"
+
+
 @pytest.mark.parametrize(
     ("plot_type", "x", "y", "template", "plot_code"),
     [
@@ -598,3 +668,95 @@ def test_create_plot_missing_exact_source_sheet_is_stable_object_error(
     assert caught.value.code is ErrorCode.OBJECT_NOT_FOUND
     assert origin_api.find_sheet_calls == [("w", "DeletedSheet")]
     assert origin_api.new_graph_calls == []
+
+
+def test_inspect_graph_reads_live_structure_axes_styles_and_source_values(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.labels = ["X", "Y"]
+    worksheet.values = {"X": [0, 1, 2], "Y": [1, None, 5]}
+    origin_api.worksheets["SourceSheet"] = worksheet
+    adapter.create_plot(
+        "SourceSheet",
+        PlotType.LINE,
+        "X",
+        ["Y"],
+        None,
+    )
+
+    inspected = adapter.inspect_graph("Graph1")
+
+    assert origin_api.find_graph_calls == ["Graph1"]
+    assert origin_api.find_sheet_calls == [
+        ("w", "SourceSheet"),
+        ("w", "SourceSheet"),
+    ]
+    assert inspected.graph_name == "Graph1"
+    assert len(inspected.layers) == 1
+    layer = inspected.layers[0]
+    assert layer.layer_name == "Layer1"
+    assert layer.x_axis.limits == (0.0, 2.0, 1.0)
+    assert layer.x_axis.scale == 1
+    assert layer.y_axis.limits == (1.0, 5.0, 2.0)
+    assert layer.y_axis.scale == 1
+    assert len(layer.plots) == 1
+    plot = layer.plots[0]
+    assert plot.plot_name == "Plot1"
+    assert (plot.sheet_name, plot.x, plot.y) == ("SourceSheet", "X", "Y")
+    assert plot.y_values == [1, None, 5]
+    assert plot.style.color == (12, 34, 56)
+    assert plot.style.symbol_kind == 4
+    assert plot.style.symbol_size == 7.5
+    assert plot.style.transparency == 15.0
+
+
+def test_inspect_graph_missing_exact_graph_is_stable_object_error(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.inspect_graph("DeletedGraph")
+
+    assert caught.value.code is ErrorCode.OBJECT_NOT_FOUND
+    assert origin_api.find_graph_calls == ["DeletedGraph"]
+
+
+@pytest.mark.parametrize("failing_field", ["axis", "style"])
+def test_inspect_graph_maps_live_axis_or_style_read_failure_to_origin_error(
+    origin_api: FakeOriginProAPI,
+    failing_field: str,
+) -> None:
+    class FailingAxis:
+        scale = 1
+
+        @property
+        def limits(self):
+            raise ValueError("bad live axis value")
+
+    class FailingColor:
+        def __iter__(self):
+            raise ValueError("bad live style value")
+
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.labels = ["X", "Y"]
+    worksheet.values = {"X": [0], "Y": [1]}
+    origin_api.worksheets["SourceSheet"] = worksheet
+    adapter.create_plot("SourceSheet", PlotType.LINE, "X", ["Y"], None)
+    graph = origin_api.graphs["Graph1"]
+    if failing_field == "axis":
+        graph.layer.axes["x"] = FailingAxis()
+    else:
+        graph.layer.plots[0].color = FailingColor()
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.inspect_graph("Graph1")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert f"bad live {failing_field} value" in caught.value.message

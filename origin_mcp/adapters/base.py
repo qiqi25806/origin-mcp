@@ -46,6 +46,45 @@ class CreatedGraph:
     plot_names: list[str]
 
 
+@dataclass(frozen=True, slots=True)
+class AdapterAxisInspection:
+    limits: tuple[float, float, float]
+    scale: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterPlotStyle:
+    color: tuple[int, int, int]
+    symbol_kind: int
+    symbol_size: float
+    transparency: float
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterPlotInspection:
+    plot_name: str
+    book_name: str | None
+    sheet_name: str
+    x: str | None
+    y: str
+    y_values: list[object]
+    style: AdapterPlotStyle
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterLayerInspection:
+    layer_name: str
+    x_axis: AdapterAxisInspection
+    y_axis: AdapterAxisInspection
+    plots: list[AdapterPlotInspection]
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterGraphInspection:
+    graph_name: str
+    layers: list[AdapterLayerInspection]
+
+
 @runtime_checkable
 class OriginAdapter(Protocol):
     def start(self, visible: bool) -> AdapterSession: ...
@@ -61,7 +100,11 @@ class OriginAdapter(Protocol):
         sheet_name: str,
     ) -> ImportedSheet: ...
 
-    def sheet_columns(self, sheet_name: str) -> list[str]: ...
+    def sheet_columns(
+        self,
+        sheet_name: str,
+        book_name: str | None = None,
+    ) -> list[str]: ...
 
     def create_plot(
         self,
@@ -70,7 +113,10 @@ class OriginAdapter(Protocol):
         x: str | None,
         y: list[str],
         title: str | None,
+        book_name: str | None = None,
     ) -> CreatedGraph: ...
+
+    def inspect_graph(self, graph_name: str) -> AdapterGraphInspection: ...
 
     def save(self, path: Path) -> None: ...
 

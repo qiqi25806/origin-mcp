@@ -52,6 +52,51 @@ class GraphResult(BaseModel):
     bindings: list[PlotBinding]
 
 
+class AxisInspection(BaseModel):
+    start: float = Field(allow_inf_nan=False)
+    end: float = Field(allow_inf_nan=False)
+    increment: float = Field(allow_inf_nan=False)
+    scale: int
+
+
+class PlotStyleInspection(BaseModel):
+    color: tuple[int, int, int]
+    symbol_kind: int
+    symbol_size: float = Field(allow_inf_nan=False)
+    transparency: float = Field(allow_inf_nan=False)
+
+
+class DescriptiveStatistics(BaseModel):
+    point_count: int
+    missing_count: int
+    minimum: float | None = Field(allow_inf_nan=False)
+    maximum: float | None = Field(allow_inf_nan=False)
+    mean: float | None = Field(allow_inf_nan=False)
+    standard_deviation: float | None = Field(allow_inf_nan=False)
+
+
+class PlotInspection(BaseModel):
+    plot_id: str
+    origin_name: str
+    binding: PlotBinding
+    style: PlotStyleInspection
+    statistics: DescriptiveStatistics
+
+
+class LayerInspection(BaseModel):
+    layer_id: str
+    origin_name: str
+    x_axis: AxisInspection
+    y_axis: AxisInspection
+    plots: list[PlotInspection]
+
+
+class GraphInspection(BaseModel):
+    graph_id: str
+    origin_name: str
+    layers: list[LayerInspection]
+
+
 class SessionInfo(BaseModel):
     session_id: str
     origin_version: str

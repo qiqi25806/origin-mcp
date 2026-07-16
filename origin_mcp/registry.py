@@ -3,13 +3,14 @@ from __future__ import annotations
 from collections import defaultdict
 
 from origin_mcp.errors import ErrorCode, OriginMCPError
-from origin_mcp.models import ObjectInfo, ObjectType
+from origin_mcp.models import ObjectInfo, ObjectType, PlotBinding
 
 
 class ObjectRegistry:
     def __init__(self) -> None:
         self._counters: defaultdict[ObjectType, int] = defaultdict(int)
         self._objects: dict[str, ObjectInfo] = {}
+        self._plot_bindings: dict[str, PlotBinding] = {}
 
     def register(
         self,
@@ -64,6 +65,27 @@ class ObjectRegistry:
         ]
         for object_id in stale_ids:
             del self._objects[object_id]
+            self._plot_bindings.pop(object_id, None)
+
+    def bind_plot(self, binding: PlotBinding) -> None:
+        plot = self.get(binding.plot_id, ObjectType.PLOT)
+        sheet = self.get(binding.sheet_id, ObjectType.SHEET)
+        if plot.session_id != sheet.session_id:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin object not found: {binding.sheet_id}",
+            )
+        self._plot_bindings[binding.plot_id] = binding.model_copy(deep=True)
+
+    def plot_binding(self, plot_id: str) -> PlotBinding:
+        self.get(plot_id, ObjectType.PLOT)
+        try:
+            return self._plot_bindings[plot_id].model_copy(deep=True)
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Registered plot has no source binding: {plot_id}",
+            ) from exc
 
     def list(
         self,

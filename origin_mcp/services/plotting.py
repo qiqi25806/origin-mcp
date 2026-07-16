@@ -78,7 +78,16 @@ class PlottingService:
                     ErrorCode.OBJECT_NOT_FOUND,
                     f"Origin object not found: {request.sheet_id}",
                 )
-            columns = self._manager.adapter.sheet_columns(sheet.origin_name)
+            if sheet.parent_id is None:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Registered worksheet has no parent workbook",
+                )
+            book = self._manager.registry.get(sheet.parent_id, ObjectType.BOOK)
+            columns = self._manager.adapter.sheet_columns(
+                sheet.origin_name,
+                book.origin_name,
+            )
             self._validate_columns(columns, request.x, request.y)
             created = self._manager.adapter.create_plot(
                 sheet.origin_name,
@@ -86,6 +95,7 @@ class PlottingService:
                 request.x,
                 list(request.y),
                 request.title,
+                book_name=book.origin_name,
             )
             if len(created.plot_names) != len(request.y):
                 raise OriginMCPError(
@@ -122,6 +132,8 @@ class PlottingService:
                 )
                 for plot, column in zip(plots, request.y, strict=True)
             ]
+            for binding in bindings:
+                self._manager.registry.bind_plot(binding)
             return GraphResult(
                 graph_id=graph.object_id,
                 layer_id=layer.object_id,

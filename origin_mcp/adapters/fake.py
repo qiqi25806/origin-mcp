@@ -8,7 +8,12 @@ import time
 import pandas as pd
 
 from origin_mcp.adapters.base import (
+    AdapterAxisInspection,
+    AdapterGraphInspection,
+    AdapterLayerInspection,
     AdapterObject,
+    AdapterPlotInspection,
+    AdapterPlotStyle,
     AdapterSession,
     AdapterStatus,
     CreatedGraph,
@@ -20,6 +25,7 @@ from origin_mcp.errors import ErrorCode, OriginMCPError
 
 @dataclass(frozen=True, slots=True)
 class FakeCreatedPlot:
+    book_name: str | None
     sheet_name: str
     plot_type: PlotType
     x: str | None
@@ -51,7 +57,11 @@ class FakeOriginAdapter:
         self.imported_frames: list[pd.DataFrame] = []
         self.imported_names: list[tuple[str, str]] = []
         self.sheet_columns_by_name: dict[str, list[str]] = {}
+        self.sheet_frames_by_name: dict[str, pd.DataFrame] = {}
+        self.sheet_columns_by_identity: dict[tuple[str, str], list[str]] = {}
+        self.sheet_frames_by_identity: dict[tuple[str, str], pd.DataFrame] = {}
         self.created_plots: list[FakeCreatedPlot] = []
+        self.graph_records: dict[str, FakeCreatedPlot] = {}
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -102,6 +112,12 @@ class FakeOriginAdapter:
         self.sheet_columns_by_name[origin_sheet_name] = [
             str(column) for column in frame.columns
         ]
+        self.sheet_frames_by_name[origin_sheet_name] = frame.copy(deep=True)
+        identity = (origin_book_name, origin_sheet_name)
+        self.sheet_columns_by_identity[identity] = [
+            str(column) for column in frame.columns
+        ]
+        self.sheet_frames_by_identity[identity] = frame.copy(deep=True)
         self.objects.extend(
             (
                 AdapterObject(ObjectType.BOOK, origin_book_name),
@@ -115,10 +131,16 @@ class FakeOriginAdapter:
         self.dirty = True
         return ImportedSheet(origin_book_name, origin_sheet_name)
 
-    def sheet_columns(self, sheet_name: str) -> list[str]:
+    def sheet_columns(
+        self,
+        sheet_name: str,
+        book_name: str | None = None,
+    ) -> list[str]:
         self._require_alive()
         try:
-            return list(self.sheet_columns_by_name[sheet_name])
+            if book_name is None:
+                return list(self.sheet_columns_by_name[sheet_name])
+            return list(self.sheet_columns_by_identity[(book_name, sheet_name)])
         except KeyError as exc:
             raise OriginMCPError(
                 ErrorCode.OBJECT_NOT_FOUND,
@@ -132,9 +154,15 @@ class FakeOriginAdapter:
         x: str | None,
         y: list[str],
         title: str | None,
+        book_name: str | None = None,
     ) -> CreatedGraph:
         self._require_alive()
-        if sheet_name not in self.sheet_columns_by_name:
+        source_exists = (
+            sheet_name in self.sheet_columns_by_name
+            if book_name is None
+            else (book_name, sheet_name) in self.sheet_columns_by_identity
+        )
+        if not source_exists:
             raise OriginMCPError(
                 ErrorCode.OBJECT_NOT_FOUND,
                 f"Origin worksheet not found: {sheet_name}",
@@ -147,6 +175,7 @@ class FakeOriginAdapter:
             f"Plot{index}" for index in range(first_plot, first_plot + len(y))
         ]
         created = FakeCreatedPlot(
+            book_name=book_name,
             sheet_name=sheet_name,
             plot_type=plot_type,
             x=x,
@@ -157,6 +186,7 @@ class FakeOriginAdapter:
             plot_names=plot_names,
         )
         self.created_plots.append(created)
+        self.graph_records[graph_name] = created
         self.objects.extend(
             [
                 AdapterObject(ObjectType.GRAPH, graph_name),
@@ -169,6 +199,81 @@ class FakeOriginAdapter:
         )
         self.dirty = True
         return CreatedGraph(graph_name, layer_name, plot_names)
+
+    def inspect_graph(self, graph_name: str) -> AdapterGraphInspection:
+        self._require_alive()
+        with self._operation_lock:
+            self._active_operations += 1
+            self.max_concurrent_operations = max(
+                self.max_concurrent_operations,
+                self._active_operations,
+            )
+        try:
+            if self.operation_delay:
+                time.sleep(self.operation_delay)
+            try:
+                created = self.graph_records[graph_name]
+            except KeyError as exc:
+                raise OriginMCPError(
+                    ErrorCode.OBJECT_NOT_FOUND,
+                    f"Origin graph not found: {graph_name}",
+                ) from exc
+            frame = (
+                self.sheet_frames_by_name[created.sheet_name]
+                if created.book_name is None
+                else self.sheet_frames_by_identity[
+                    (created.book_name, created.sheet_name)
+                ]
+            )
+            x_values = (
+                list(range(len(frame.index)))
+                if created.x is None
+                else frame[created.x].tolist()
+            )
+            y_values = [frame[column].tolist() for column in created.y]
+            return AdapterGraphInspection(
+                graph_name=created.graph_name,
+                layers=[
+                    AdapterLayerInspection(
+                        layer_name=created.layer_name,
+                        x_axis=AdapterAxisInspection(
+                            self._axis_limits(x_values),
+                            1,
+                        ),
+                        y_axis=AdapterAxisInspection(
+                            self._axis_limits(
+                                [value for values in y_values for value in values]
+                            ),
+                            1,
+                        ),
+                        plots=[
+                            AdapterPlotInspection(
+                                plot_name=plot_name,
+                                book_name=created.book_name,
+                                sheet_name=created.sheet_name,
+                                x=created.x,
+                                y=column,
+                                y_values=list(values),
+                                style=AdapterPlotStyle(
+                                    color=(31, 119, 180),
+                                    symbol_kind=3,
+                                    symbol_size=8.0,
+                                    transparency=0.0,
+                                ),
+                            )
+                            for plot_name, column, values in zip(
+                                created.plot_names,
+                                created.y,
+                                y_values,
+                                strict=True,
+                            )
+                        ],
+                    )
+                ],
+            )
+        finally:
+            with self._operation_lock:
+                self._active_operations -= 1
 
     def save(self, path: Path) -> None:
         self._require_alive()
@@ -193,7 +298,11 @@ class FakeOriginAdapter:
         self.imported_frames.clear()
         self.imported_names.clear()
         self.sheet_columns_by_name.clear()
+        self.sheet_frames_by_name.clear()
+        self.sheet_columns_by_identity.clear()
+        self.sheet_frames_by_identity.clear()
         self.created_plots.clear()
+        self.graph_records.clear()
 
     def probe(self) -> bool:
         self._require_alive()
@@ -224,3 +333,20 @@ class FakeOriginAdapter:
                 ErrorCode.SESSION_UNAVAILABLE,
                 "Origin session is unavailable",
             )
+
+    @staticmethod
+    def _axis_limits(values: list[object]) -> tuple[float, float, float]:
+        finite = []
+        for value in values:
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError):
+                continue
+            if pd.notna(numeric) and numeric not in (float("inf"), float("-inf")):
+                finite.append(numeric)
+        if not finite:
+            return 0.0, 1.0, 1.0
+        start = min(finite)
+        end = max(finite)
+        increment = (end - start) / 2 if end != start else 1.0
+        return float(start), float(end), float(increment)

@@ -1,7 +1,7 @@
 import pytest
 
 from origin_mcp.errors import ErrorCode, OriginMCPError
-from origin_mcp.models import ObjectType
+from origin_mcp.models import ObjectType, PlotBinding
 from origin_mcp.registry import ObjectRegistry
 
 
@@ -84,3 +84,27 @@ def test_register_requires_a_current_parent_in_the_same_session() -> None:
         parent_id=parent.object_id,
     )
     assert child.parent_id == parent.object_id
+
+
+def test_plot_binding_rejects_a_source_sheet_from_another_session() -> None:
+    registry = ObjectRegistry()
+    layer = registry.register("session-001", ObjectType.LAYER, "Layer1")
+    plot = registry.register(
+        "session-001",
+        ObjectType.PLOT,
+        "Plot1",
+        parent_id=layer.object_id,
+    )
+    sheet = registry.register("session-002", ObjectType.SHEET, "Data")
+
+    with pytest.raises(OriginMCPError) as caught:
+        registry.bind_plot(
+            PlotBinding(
+                plot_id=plot.object_id,
+                sheet_id=sheet.object_id,
+                x="X",
+                y="Y",
+            )
+        )
+
+    assert caught.value.code is ErrorCode.OBJECT_NOT_FOUND
