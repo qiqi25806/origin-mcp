@@ -222,6 +222,104 @@ async def test_late_start_completion_restores_manager_session_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_late_start_reconciliation_drives_registered_object_listing() -> None:
+    class ControlledSlowStartAdapter(FakeOriginAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release_start = threading.Event()
+            self.start_finished = threading.Event()
+
+        def start(self, visible: bool) -> AdapterSession:
+            if not self.release_start.wait(timeout=2):
+                raise AssertionError("test did not release the blocked start")
+            try:
+                return super().start(visible)
+            finally:
+                self.start_finished.set()
+
+    adapter = ControlledSlowStartAdapter()
+    registry = ObjectRegistry()
+    manager = SessionManager(
+        adapter,
+        visible=True,
+        timeout_seconds=0.04,
+        registry=registry,
+    )
+
+    with pytest.raises(OriginMCPError) as timed_out:
+        await manager.start()
+    registered = registry.register("session-001", ObjectType.BOOK, "Book1")
+    adapter.release_start.set()
+    worker_finished = await asyncio.to_thread(adapter.start_finished.wait, 1)
+
+    assert timed_out.value.code is ErrorCode.OPERATION_TIMEOUT
+    assert worker_finished is True
+    async with asyncio.timeout(1):
+        while True:
+            try:
+                objects = await manager.list_objects()
+            except OriginMCPError as exc:
+                assert exc.code is ErrorCode.SESSION_UNAVAILABLE
+                await asyncio.sleep(0)
+            else:
+                break
+
+    assert objects == [registered]
+
+
+@pytest.mark.asyncio
+async def test_registered_object_counts_include_zero_and_multiple_types() -> None:
+    registry = ObjectRegistry()
+    manager = SessionManager(
+        FakeOriginAdapter(),
+        visible=True,
+        timeout_seconds=2,
+        registry=registry,
+    )
+    session = await manager.start()
+    registry.register(session.session_id, ObjectType.BOOK, "Book1")
+    registry.register(session.session_id, ObjectType.BOOK, "Book2")
+    registry.register(session.session_id, ObjectType.PLOT, "Data1_B")
+
+    assert await manager.object_counts() == {
+        "book": 2,
+        "sheet": 0,
+        "graph": 0,
+        "layer": 0,
+        "plot": 1,
+        "report": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_object_queries_do_not_leak_without_a_runnable_session() -> None:
+    adapter = FakeOriginAdapter()
+    manager = SessionManager(
+        adapter,
+        visible=True,
+        timeout_seconds=2,
+    )
+
+    for operation in (manager.list_objects, manager.object_counts):
+        with pytest.raises(OriginMCPError) as no_session:
+            await operation()
+        assert no_session.value.code is ErrorCode.SESSION_UNAVAILABLE
+
+    session = await manager.start()
+    manager.registry.register(session.session_id, ObjectType.BOOK, "Book1")
+    adapter.alive = False
+    dead_status = await manager.status()
+    adapter.alive = True
+    manager.registry.register(session.session_id, ObjectType.BOOK, "StaleBook")
+
+    assert dead_status.alive is False
+    for operation in (manager.list_objects, manager.object_counts):
+        with pytest.raises(OriginMCPError) as cleanup_only:
+            await operation()
+        assert cleanup_only.value.code is ErrorCode.SESSION_UNAVAILABLE
+
+
+@pytest.mark.asyncio
 async def test_late_failed_start_reconciles_ownership_before_cleanup() -> None:
     class LateFailingStartAdapter(FakeOriginAdapter):
         def __init__(self) -> None:

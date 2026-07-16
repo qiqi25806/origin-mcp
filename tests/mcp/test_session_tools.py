@@ -63,7 +63,18 @@ async def test_session_tools_return_structured_envelopes(settings: Settings) -> 
         status = await client.call_tool("origin_get_status", {})
         assert status.structuredContent["ok"] is True
         assert status.structuredContent["data"]["alive"] is True
+        assert status.structuredContent["data"]["version"] == "2026"
         assert status.structuredContent["data"]["visible"] is False
+        assert status.structuredContent["data"]["project_path"] is None
+        assert status.structuredContent["data"]["dirty"] is False
+        assert status.structuredContent["data"]["object_counts"] == {
+            "book": 0,
+            "sheet": 0,
+            "graph": 0,
+            "layer": 0,
+            "plot": 0,
+            "report": 0,
+        }
 
         objects = await client.call_tool("origin_list_objects", {})
         assert objects.structuredContent["ok"] is True

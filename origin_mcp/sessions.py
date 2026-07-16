@@ -7,7 +7,7 @@ from typing import TypeVar
 
 from origin_mcp.adapters.base import AdapterSession, AdapterStatus, OriginAdapter
 from origin_mcp.errors import ErrorCode, OriginMCPError
-from origin_mcp.models import CloseAction
+from origin_mcp.models import CloseAction, ObjectInfo, ObjectType
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 
@@ -56,6 +56,25 @@ class SessionManager:
     async def status(self) -> AdapterStatus:
         self._require_session()
         return await self.run(self.adapter.status)
+
+    async def list_objects(
+        self,
+        object_type: ObjectType | None = None,
+    ) -> list[ObjectInfo]:
+        def list_current_session() -> list[ObjectInfo]:
+            session = self._require_session()
+            return self.registry.list(session.session_id, object_type)
+
+        return await self.run(list_current_session)
+
+    async def object_counts(self) -> dict[str, int]:
+        objects = await self.list_objects()
+        return {
+            object_type.value: sum(
+                info.object_type is object_type for info in objects
+            )
+            for object_type in ObjectType
+        }
 
     async def close(
         self,

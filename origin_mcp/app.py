@@ -29,18 +29,15 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     )
     app = FastMCP("Origin MCP", json_response=True)
     start_lock = asyncio.Lock()
-    active_session_id: str | None = None
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
         visible: bool | None = None,
     ) -> dict[str, Any]:
-        nonlocal active_session_id
         try:
             async with start_lock:
                 manager.visible = settings.visible if visible is None else visible
                 session = await manager.start()
-                active_session_id = session.session_id
             data = SessionInfo(
                 session_id=session.session_id,
                 origin_version=session.version,
@@ -54,7 +51,20 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     async def origin_get_status() -> dict[str, Any]:
         try:
             status = await manager.status()
-            return ToolEnvelope.success(status).model_dump(mode="json")
+            if status.alive:
+                object_counts = await manager.object_counts()
+            else:
+                object_counts = {object_type.value: 0 for object_type in ObjectType}
+            data = {
+                "alive": status.alive,
+                "version": status.version,
+                "visible": status.visible,
+                "project_path": status.project_path,
+                "dirty": status.dirty,
+                "owned": status.owned,
+                "object_counts": object_counts,
+            }
+            return ToolEnvelope.success(data).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()
 
@@ -63,14 +73,11 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         action: CloseAction,
         save_path: str | None = None,
     ) -> dict[str, Any]:
-        nonlocal active_session_id
         try:
             await manager.close(
                 action,
                 Path(save_path) if save_path is not None else None,
             )
-            if action in (CloseAction.SAVE, CloseAction.DISCARD):
-                active_session_id = None
             return ToolEnvelope.success(None).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()
@@ -80,9 +87,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         object_type: ObjectType | None = None,
     ) -> dict[str, Any]:
         try:
-            objects = await manager.run(
-                lambda: registry.list(active_session_id or "", object_type)
-            )
+            objects = await manager.list_objects(object_type)
             return ToolEnvelope.success(objects).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()
