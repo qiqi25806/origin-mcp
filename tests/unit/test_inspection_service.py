@@ -412,3 +412,85 @@ async def test_inspect_graph_rejects_malformed_adapter_numeric_shapes(
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert "malformed" in caught.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["axis_scale", "symbol_kind"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), True, 1.5])
+async def test_inspect_graph_rejects_invalid_integer_like_adapter_values(
+    tmp_path: Path,
+    field: str,
+    value: object,
+) -> None:
+    class InvalidIntegerAdapter(FakeOriginAdapter):
+        def inspect_graph(self, graph_name: str) -> AdapterGraphInspection:
+            result = super().inspect_graph(graph_name)
+            layer = result.layers[0]
+            if field == "axis_scale":
+                layer = replace(
+                    layer,
+                    x_axis=replace(layer.x_axis, scale=value),
+                )
+            else:
+                plot = layer.plots[0]
+                layer = replace(
+                    layer,
+                    plots=[
+                        replace(
+                            plot,
+                            style=replace(plot.style, symbol_kind=value),
+                        )
+                    ],
+                )
+            return replace(result, layers=[layer])
+
+    service, _, _, graph_id = await _started_graph(
+        tmp_path,
+        ["X,Y", "0,1"],
+        y=["Y"],
+        adapter=InvalidIntegerAdapter(),
+    )
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.inspect_graph(graph_id)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "malformed" in caught.value.message
+
+
+@pytest.mark.asyncio
+async def test_inspect_graph_rejects_none_style_color_container(
+    tmp_path: Path,
+) -> None:
+    class NoneColorAdapter(FakeOriginAdapter):
+        def inspect_graph(self, graph_name: str) -> AdapterGraphInspection:
+            result = super().inspect_graph(graph_name)
+            layer = result.layers[0]
+            plot = layer.plots[0]
+            return replace(
+                result,
+                layers=[
+                    replace(
+                        layer,
+                        plots=[
+                            replace(
+                                plot,
+                                style=replace(plot.style, color=None),
+                            )
+                        ],
+                    )
+                ],
+            )
+
+    service, _, _, graph_id = await _started_graph(
+        tmp_path,
+        ["X,Y", "0,1"],
+        y=["Y"],
+        adapter=NoneColorAdapter(),
+    )
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.inspect_graph(graph_id)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "malformed" in caught.value.message

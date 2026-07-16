@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
 from dataclasses import dataclass
+import math
+from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
@@ -25,7 +26,12 @@ from origin_mcp.models import PlotType
 
 
 _COM_EXCEPTIONS = (OSError, RuntimeError, pywintypes.com_error)
-_INSPECTION_EXCEPTIONS = _COM_EXCEPTIONS + (AttributeError, TypeError, ValueError)
+_INSPECTION_EXCEPTIONS = _COM_EXCEPTIONS + (
+    AttributeError,
+    OverflowError,
+    TypeError,
+    ValueError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,8 +295,8 @@ class OriginProAdapter:
             recorded = self._graph_bindings[graph_name]
         except KeyError as exc:
             raise OriginMCPError(
-                ErrorCode.OBJECT_NOT_FOUND,
-                f"Origin graph binding not found: {graph_name}",
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin graph has no recorded binding: {graph_name}",
             ) from exc
 
         try:
@@ -334,8 +340,11 @@ class OriginProAdapter:
                             y=binding.y,
                             y_values=list(worksheet.to_list(binding.y)),
                             style=AdapterPlotStyle(
-                                color=tuple(actual_plot.color),
-                                symbol_kind=int(actual_plot.symbol_kind),
+                                color=self._inspection_color(actual_plot.color),
+                                symbol_kind=self._inspection_integer(
+                                    actual_plot.symbol_kind,
+                                    "symbol kind",
+                                ),
                                 symbol_size=float(actual_plot.symbol_size),
                                 transparency=float(actual_plot.transparency),
                             ),
@@ -348,11 +357,17 @@ class OriginProAdapter:
                         layer_name=layer.name,
                         x_axis=AdapterAxisInspection(
                             limits=tuple(float(value) for value in x_axis.limits),
-                            scale=int(x_axis.scale),
+                            scale=self._inspection_integer(
+                                x_axis.scale,
+                                "X axis scale",
+                            ),
                         ),
                         y_axis=AdapterAxisInspection(
                             limits=tuple(float(value) for value in y_axis.limits),
-                            scale=int(y_axis.scale),
+                            scale=self._inspection_integer(
+                                y_axis.scale,
+                                "Y axis scale",
+                            ),
                         ),
                         plots=plots,
                     )
@@ -365,6 +380,30 @@ class OriginProAdapter:
                 ErrorCode.ORIGIN_ERROR,
                 f"Origin failed to inspect graph {graph_name}: {exc}",
             ) from exc
+
+    @staticmethod
+    def _inspection_integer(value: object, field: str) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"Origin returned an invalid {field}")
+        numeric = float(value)
+        if not math.isfinite(numeric) or not numeric.is_integer():
+            raise ValueError(f"Origin returned an invalid {field}")
+        return int(numeric)
+
+    @staticmethod
+    def _inspection_color(value: object) -> tuple[int, int, int]:
+        color = tuple(value)
+        if (
+            len(color) != 3
+            or any(
+                isinstance(channel, bool)
+                or not isinstance(channel, int)
+                or not 0 <= channel <= 255
+                for channel in color
+            )
+        ):
+            raise ValueError("Origin returned an invalid plot color")
+        return color
 
     def save(self, path: Path) -> None:
         self._require_responsive()

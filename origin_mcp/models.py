@@ -56,12 +56,12 @@ class AxisInspection(BaseModel):
     start: float = Field(allow_inf_nan=False)
     end: float = Field(allow_inf_nan=False)
     increment: float = Field(allow_inf_nan=False)
-    scale: int
+    scale: int = Field(strict=True)
 
 
 class PlotStyleInspection(BaseModel):
     color: tuple[int, int, int]
-    symbol_kind: int
+    symbol_kind: int = Field(strict=True)
     symbol_size: float = Field(allow_inf_nan=False)
     transparency: float = Field(allow_inf_nan=False)
 

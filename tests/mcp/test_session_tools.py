@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import os
 from pathlib import Path
 
@@ -325,6 +326,54 @@ async def test_inspect_graph_tool_returns_stable_object_failure(
 
     assert result.structuredContent["ok"] is False
     assert result.structuredContent["error"]["code"] == "OBJECT_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_inspect_graph_tool_maps_malformed_adapter_value_to_domain_envelope(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    class InvalidScaleAdapter(FakeOriginAdapter):
+        def inspect_graph(self, graph_name: str):
+            result = super().inspect_graph(graph_name)
+            layer = result.layers[0]
+            return replace(
+                result,
+                layers=[
+                    replace(
+                        layer,
+                        x_axis=replace(layer.x_axis, scale=float("inf")),
+                    )
+                ],
+            )
+
+    source = tmp_path / "inspection.csv"
+    source.write_text("X,Y\n0,1\n", encoding="utf-8")
+    app = create_app(settings, InvalidScaleAdapter())
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "X", "y": ["Y"]},
+        )
+        plotted = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "line",
+                "x": "X",
+                "y": ["Y"],
+            },
+        )
+        result = await client.call_tool(
+            "origin_inspect_graph",
+            {"graph_id": plotted.structuredContent["data"]["graph_id"]},
+        )
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "ORIGIN_ERROR"
 
 
 @pytest.mark.asyncio

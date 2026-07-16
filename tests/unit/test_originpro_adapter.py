@@ -726,6 +726,20 @@ def test_inspect_graph_missing_exact_graph_is_stable_object_error(
     assert origin_api.find_graph_calls == ["DeletedGraph"]
 
 
+def test_inspect_graph_live_graph_without_recorded_binding_is_origin_error(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    origin_api.graphs["Graph1"] = FakeGraph("Graph1")
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.inspect_graph("Graph1")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "recorded binding" in caught.value.message
+
+
 @pytest.mark.parametrize("failing_field", ["axis", "style"])
 def test_inspect_graph_maps_live_axis_or_style_read_failure_to_origin_error(
     origin_api: FakeOriginProAPI,
@@ -760,3 +774,60 @@ def test_inspect_graph_maps_live_axis_or_style_read_failure_to_origin_error(
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert f"bad live {failing_field} value" in caught.value.message
+
+
+@pytest.mark.parametrize("field", ["axis_scale", "symbol_kind"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_inspect_graph_maps_non_finite_integer_like_live_values_to_origin_error(
+    origin_api: FakeOriginProAPI,
+    field: str,
+    value: float,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.labels = ["X", "Y"]
+    worksheet.values = {"X": [0], "Y": [1]}
+    origin_api.worksheets["SourceSheet"] = worksheet
+    adapter.create_plot("SourceSheet", PlotType.LINE, "X", ["Y"], None)
+    graph = origin_api.graphs["Graph1"]
+    if field == "axis_scale":
+        graph.layer.axes["x"].scale = value
+    else:
+        graph.layer.plots[0].symbol_kind = value
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.inspect_graph("Graph1")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "inspect graph" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    "color",
+    [
+        (1, 2),
+        (1, True, 3),
+        (1, 2.5, 3),
+        (1, -1, 3),
+        (1, 256, 3),
+    ],
+)
+def test_inspect_graph_rejects_malformed_live_rgb_color(
+    origin_api: FakeOriginProAPI,
+    color: tuple[object, ...],
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.labels = ["X", "Y"]
+    worksheet.values = {"X": [0], "Y": [1]}
+    origin_api.worksheets["SourceSheet"] = worksheet
+    adapter.create_plot("SourceSheet", PlotType.LINE, "X", ["Y"], None)
+    origin_api.graphs["Graph1"].layer.plots[0].color = color
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.inspect_graph("Graph1")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "invalid plot color" in caught.value.message

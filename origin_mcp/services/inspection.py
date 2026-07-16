@@ -3,6 +3,8 @@ from __future__ import annotations
 import math
 import statistics
 
+from pydantic import ValidationError
+
 from origin_mcp.adapters.base import AdapterAxisInspection, AdapterPlotStyle
 from origin_mcp.errors import ErrorCode, OriginMCPError
 from origin_mcp.models import (
@@ -104,43 +106,72 @@ class InspectionService:
     def _axis(axis: AdapterAxisInspection) -> AxisInspection:
         try:
             values = tuple(float(value) for value in axis.limits)
-        except (TypeError, ValueError) as exc:
+        except (OverflowError, TypeError, ValueError) as exc:
             raise InspectionService._malformed_error() from exc
         if len(values) != 3:
             raise InspectionService._malformed_error()
         if not all(math.isfinite(value) for value in values):
             raise InspectionService._non_finite_error()
         start, end, increment = values
-        return AxisInspection(
-            start=float(start),
-            end=float(end),
-            increment=float(increment),
-            scale=axis.scale,
-        )
+        scale = InspectionService._integer_like(axis.scale)
+        try:
+            return AxisInspection(
+                start=float(start),
+                end=float(end),
+                increment=float(increment),
+                scale=scale,
+            )
+        except ValidationError as exc:
+            raise InspectionService._malformed_error() from exc
 
     @staticmethod
     def _style(style: AdapterPlotStyle) -> PlotStyleInspection:
+        try:
+            color = tuple(style.color)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise InspectionService._malformed_error() from exc
         if (
-            len(style.color) != 3
+            len(color) != 3
             or any(
-                not isinstance(channel, int) or not 0 <= channel <= 255
-                for channel in style.color
+                isinstance(channel, bool)
+                or not isinstance(channel, int)
+                or not 0 <= channel <= 255
+                for channel in color
             )
         ):
             raise InspectionService._malformed_error()
         try:
             symbol_size = float(style.symbol_size)
             transparency = float(style.transparency)
-        except (TypeError, ValueError) as exc:
+        except (OverflowError, TypeError, ValueError) as exc:
             raise InspectionService._malformed_error() from exc
         if not math.isfinite(symbol_size) or not math.isfinite(transparency):
             raise InspectionService._non_finite_error()
-        return PlotStyleInspection(
-            color=style.color,
-            symbol_kind=style.symbol_kind,
-            symbol_size=symbol_size,
-            transparency=transparency,
-        )
+        symbol_kind = InspectionService._integer_like(style.symbol_kind)
+        try:
+            return PlotStyleInspection(
+                color=color,
+                symbol_kind=symbol_kind,
+                symbol_size=symbol_size,
+                transparency=transparency,
+            )
+        except ValidationError as exc:
+            raise InspectionService._malformed_error() from exc
+
+    @staticmethod
+    def _integer_like(value: object) -> int:
+        if isinstance(value, bool):
+            raise InspectionService._malformed_error()
+        try:
+            numeric = float(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise InspectionService._malformed_error() from exc
+        if not math.isfinite(numeric) or not numeric.is_integer():
+            raise InspectionService._malformed_error()
+        try:
+            return int(numeric)
+        except (OverflowError, ValueError) as exc:
+            raise InspectionService._malformed_error() from exc
 
     @staticmethod
     def _statistics(values: list[object]) -> DescriptiveStatistics:
