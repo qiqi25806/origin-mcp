@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from origin_mcp.adapters.fake import FakeOriginAdapter
+from origin_mcp.app import create_app
+from origin_mcp.config import Settings
+
+
+FOUNDATION_TOOLS = {
+    "origin_start_session",
+    "origin_get_status",
+    "origin_close_session",
+    "origin_list_objects",
+}
+CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
+WORKTREE = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    template_directory = tmp_path / "templates"
+    template_directory.mkdir()
+    return Settings(
+        visible=True,
+        operation_timeout_seconds=2,
+        allowed_roots=(tmp_path.resolve(),),
+        overwrite_by_default=False,
+        template_directory=template_directory.resolve(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_tools_return_structured_envelopes(settings: Settings) -> None:
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        names = {tool.name for tool in (await client.list_tools()).tools}
+        assert names == FOUNDATION_TOOLS
+
+        started = await client.call_tool("origin_start_session", {"visible": False})
+        assert started.structuredContent == {
+            "ok": True,
+            "data": {
+                "session_id": "session-001",
+                "origin_version": "2026",
+                "visible": False,
+            },
+            "warnings": [],
+            "origin_messages": [],
+            "error": None,
+        }
+
+        status = await client.call_tool("origin_get_status", {})
+        assert status.structuredContent["ok"] is True
+        assert status.structuredContent["data"]["alive"] is True
+        assert status.structuredContent["data"]["visible"] is False
+
+        objects = await client.call_tool("origin_list_objects", {})
+        assert objects.structuredContent["ok"] is True
+        assert objects.structuredContent["data"] == []
+
+        closed = await client.call_tool(
+            "origin_close_session", {"action": "discard"}
+        )
+        assert closed.structuredContent["ok"] is True
+        assert closed.structuredContent["data"] is None
+
+
+@pytest.mark.asyncio
+async def test_origin_errors_return_failure_envelopes(settings: Settings) -> None:
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        result = await client.call_tool("origin_get_status", {})
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "SESSION_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_unexpected_tool_exceptions_are_not_converted(
+    settings: Settings,
+) -> None:
+    class UnexpectedStatusAdapter(FakeOriginAdapter):
+        def status(self):
+            raise RuntimeError("unexpected adapter defect")
+
+    app = create_app(settings, UnexpectedStatusAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": True})
+        result = await client.call_tool("origin_get_status", {})
+
+    assert result.isError is True
+    assert result.structuredContent is None
+    assert "unexpected adapter defect" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_stdio_server_initializes_and_lists_exact_foundation_tools(
+    tmp_path: Path,
+) -> None:
+    template_directory = tmp_path / "templates"
+    template_directory.mkdir()
+    config_path = tmp_path / "origin-mcp.toml"
+    config_path.write_text(
+        "\n".join(
+            (
+                "[origin]",
+                "visible = true",
+                "operation_timeout_seconds = 2",
+                "",
+                "[files]",
+                f'allowed_roots = ["{tmp_path.as_posix()}"]',
+                "overwrite_by_default = false",
+                "",
+                "[templates]",
+                f'directory = "{template_directory.as_posix()}"',
+            )
+        ),
+        encoding="utf-8",
+    )
+    server = StdioServerParameters(
+        command=str(CONDA_EXE),
+        args=[
+            "run",
+            "--no-capture-output",
+            "-n",
+            "origin-mcp",
+            "python",
+            "-m",
+            "origin_mcp.server",
+        ],
+        cwd=WORKTREE,
+        env={**os.environ, "ORIGIN_MCP_CONFIG": str(config_path)},
+    )
+
+    async with asyncio.timeout(20):
+        async with stdio_client(server) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as client:
+                initialized = await client.initialize()
+                tools = await client.list_tools()
+
+    assert initialized.serverInfo.name == "Origin MCP"
+    assert {tool.name for tool in tools.tools} == FOUNDATION_TOOLS
