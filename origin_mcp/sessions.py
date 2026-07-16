@@ -34,17 +34,17 @@ class SessionManager:
         self._cleanup_pending = False
 
     async def start(self) -> AdapterSession:
-        if self._session is not None or self._cleanup_pending:
-            raise OriginMCPError(
-                ErrorCode.ORIGIN_ERROR,
-                "Origin session cleanup is required before starting another session",
-            )
+        self._require_start_available()
         try:
             return await self._run(
                 lambda: self.adapter.start(self.visible),
                 on_success=self._adopt_session,
+                on_late_failure=self._reconcile_late_failed_start,
+                before_worker=self._require_start_available,
             )
         except OriginMCPError as exc:
+            if self._session is not None or self._cleanup_pending:
+                raise
             if exc.code is not ErrorCode.OPERATION_TIMEOUT:
                 self._cleanup_pending = True
                 try:
@@ -62,19 +62,19 @@ class SessionManager:
         action: CloseAction,
         save_path: Path | None = None,
     ) -> None:
-        if self._session is None:
-            if not self._cleanup_pending:
-                self._require_session()
+        if self._cleanup_pending:
             if action is not CloseAction.DISCARD:
                 raise OriginMCPError(
                     ErrorCode.SESSION_UNAVAILABLE,
-                    "Only discard cleanup is available for an incomplete session start",
+                    "Only discard cleanup is available while session cleanup is pending",
                 )
             await self._run(
                 lambda: self.adapter.close(discard=True),
                 on_success=self._complete_close,
             )
             return
+        if self._session is None:
+            self._require_session()
         status = await self.status()
         if action is CloseAction.CANCEL:
             if status.dirty:
@@ -106,6 +106,11 @@ class SessionManager:
 
     async def run(self, operation: Callable[[], T]) -> T:
         self._require_session()
+        if self._cleanup_pending:
+            raise OriginMCPError(
+                ErrorCode.SESSION_UNAVAILABLE,
+                "Origin session is available only for discard cleanup",
+            )
         return await self._run(operation)
 
     async def _run(
@@ -113,14 +118,22 @@ class SessionManager:
         operation: Callable[[], T],
         *,
         on_success: Callable[[T], None] | None = None,
+        on_late_failure: Callable[[BaseException], None] | None = None,
+        before_worker: Callable[[], None] | None = None,
     ) -> T:
         await self._lock.acquire()
+        try:
+            if before_worker is not None:
+                before_worker()
+        except BaseException:
+            self._lock.release()
+            raise
         worker = asyncio.create_task(asyncio.to_thread(operation))
         try:
             async with asyncio.timeout(self.timeout_seconds):
                 result = await asyncio.shield(worker)
         except TimeoutError as exc:
-            self._reconcile_when_done(worker, on_success)
+            self._reconcile_when_done(worker, on_success, on_late_failure)
             raise OriginMCPError(
                 ErrorCode.OPERATION_TIMEOUT,
                 f"Origin operation timed out after {self.timeout_seconds} seconds",
@@ -129,7 +142,7 @@ class SessionManager:
             if worker.done():
                 self._lock.release()
             else:
-                self._reconcile_when_done(worker, on_success)
+                self._reconcile_when_done(worker, on_success, on_late_failure)
             raise
         else:
             try:
@@ -144,12 +157,14 @@ class SessionManager:
         self,
         worker: asyncio.Task[T],
         on_success: Callable[[T], None] | None,
+        on_late_failure: Callable[[BaseException], None] | None,
     ) -> None:
         def finish(completed: asyncio.Task[T]) -> None:
             try:
                 result = completed.result()
-            except BaseException:
-                pass
+            except BaseException as exc:
+                if on_late_failure is not None:
+                    on_late_failure(exc)
             else:
                 self._reconcile_result(result)
                 if on_success is not None:
@@ -159,13 +174,25 @@ class SessionManager:
 
         worker.add_done_callback(finish)
 
+    def _reconcile_late_failed_start(self, _exc: BaseException) -> None:
+        self._cleanup_pending = True
+        asyncio.create_task(self._probe_late_failed_start_ownership())
+
+    async def _probe_late_failed_start_ownership(self) -> None:
+        try:
+            await self._run(self.adapter.status)
+        except Exception:
+            pass
+
     def _reconcile_result(self, result: object) -> None:
         if not isinstance(result, AdapterStatus):
             return
         if not result.alive:
             self._invalidate_session_registry()
         if result.owned:
-            self._cleanup_pending = not result.alive or self._session is None
+            self._cleanup_pending = (
+                self._cleanup_pending or not result.alive or self._session is None
+            )
             return
         self._cleanup_pending = False
         if not result.alive:
@@ -186,6 +213,13 @@ class SessionManager:
                 "Origin session is unavailable",
             )
         return self._session
+
+    def _require_start_available(self) -> None:
+        if self._session is not None or self._cleanup_pending:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin session cleanup is required before starting another session",
+            )
 
     def _invalidate_current_session(self) -> None:
         self._invalidate_session_registry()

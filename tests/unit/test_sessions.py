@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+import threading
 import time
 
 import pytest
@@ -221,6 +222,58 @@ async def test_late_start_completion_restores_manager_session_state() -> None:
 
 
 @pytest.mark.asyncio
+async def test_late_failed_start_reconciles_ownership_before_cleanup() -> None:
+    class LateFailingStartAdapter(FakeOriginAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release_start = threading.Event()
+            self.status_checked = threading.Event()
+            self.start_calls = 0
+
+        def start(self, visible: bool) -> AdapterSession:
+            self.start_calls += 1
+            if self.start_calls == 1:
+                if not self.release_start.wait(timeout=2):
+                    raise AssertionError("test did not release the blocked start")
+                self.owns_instance = True
+                self.alive = True
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin failed after retaining ownership",
+                )
+            return super().start(visible)
+
+        def status(self):
+            result = super().status()
+            self.status_checked.set()
+            return result
+
+    adapter = LateFailingStartAdapter()
+    manager = SessionManager(adapter, visible=True, timeout_seconds=0.04)
+
+    with pytest.raises(OriginMCPError) as timed_out:
+        await manager.start()
+
+    queued_restart = asyncio.create_task(manager.start())
+    asyncio.get_running_loop().call_soon(adapter.release_start.set)
+
+    with pytest.raises(OriginMCPError) as pending_restart:
+        await queued_restart
+
+    assert timed_out.value.code is ErrorCode.OPERATION_TIMEOUT
+    ownership_reconciled = await asyncio.to_thread(adapter.status_checked.wait, 1)
+    assert ownership_reconciled is True
+    assert pending_restart.value.code is ErrorCode.ORIGIN_ERROR
+    assert adapter.start_calls == 1
+
+    await manager.close(CloseAction.DISCARD)
+    restarted = await manager.start()
+
+    assert adapter.close_calls == [True]
+    assert restarted.session_id == "session-001"
+
+
+@pytest.mark.asyncio
 async def test_dead_adapter_status_invalidates_the_session_registry() -> None:
     adapter = FakeOriginAdapter()
     registry = ObjectRegistry()
@@ -247,7 +300,7 @@ async def test_dead_adapter_status_invalidates_the_session_registry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unresponsive_owned_session_can_be_discarded_then_restarted() -> None:
+async def test_recovered_owned_session_remains_cleanup_only_until_discard() -> None:
     adapter = FakeOriginAdapter()
     registry = ObjectRegistry()
     manager = SessionManager(
@@ -267,8 +320,10 @@ async def test_unresponsive_owned_session_can_be_discarded_then_restarted() -> N
         registry.get(book.object_id)
     with pytest.raises(OriginMCPError) as pending_restart:
         await manager.start()
+
+    adapter.alive = True
     with pytest.raises(OriginMCPError) as unavailable_operation:
-        await manager.run(adapter.probe)
+        await manager.run(adapter.status)
 
     assert stale_object.value.code is ErrorCode.OBJECT_NOT_FOUND
     assert pending_restart.value.code is ErrorCode.ORIGIN_ERROR
