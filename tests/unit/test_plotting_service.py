@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
+from origin_mcp.adapters.base import AdapterObject
 from origin_mcp.adapters.fake import FakeOriginAdapter
 from origin_mcp.errors import ErrorCode, OriginMCPError
 from origin_mcp.models import CloseAction, ObjectType, PlotType
@@ -126,6 +128,19 @@ async def test_create_plot_theme_failure_deletes_only_new_graph_and_registers_no
         tmp_path,
         FailingThemeAdapter(),
     )
+    colliders = [
+        AdapterObject(ObjectType.BOOK, "Graph1"),
+        AdapterObject(ObjectType.SHEET, "Layer1", "Graph1"),
+        AdapterObject(ObjectType.GRAPH, "Graph1"),
+        AdapterObject(ObjectType.LAYER, "Layer1", "Graph1"),
+        AdapterObject(ObjectType.GRAPH, "OtherGraph"),
+        AdapterObject(ObjectType.LAYER, "Layer1", "OtherGraph"),
+        AdapterObject(ObjectType.PLOT, "Plot1", "Layer1"),
+    ]
+    adapter.objects[0:0] = colliders
+    collision_frame = pd.DataFrame({"A": [1.0]})
+    adapter.sheet_columns_by_identity[("Graph1", "Layer1")] = ["A"]
+    adapter.sheet_frames_by_identity[("Graph1", "Layer1")] = collision_frame
 
     with pytest.raises(OriginMCPError) as caught:
         await service.create_plot(
@@ -143,6 +158,12 @@ async def test_create_plot_theme_failure_deletes_only_new_graph_and_registers_no
     assert adapter.created_plots == []
     assert adapter.graph_records == {}
     assert await manager.list_objects(ObjectType.GRAPH) == []
+    assert all(any(item is collider for item in adapter.objects) for collider in colliders)
+    assert adapter.sheet_columns_by_identity[("Graph1", "Layer1")] == ["A"]
+    assert adapter.sheet_frames_by_identity[("Graph1", "Layer1")].equals(
+        collision_frame
+    )
+    assert ("Book1", "force") in adapter.sheet_columns_by_identity
 
 
 @pytest.mark.asyncio

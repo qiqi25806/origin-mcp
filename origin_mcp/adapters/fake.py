@@ -72,6 +72,7 @@ class FakeOriginAdapter:
         self.sheet_frames_by_identity: dict[tuple[str, str], pd.DataFrame] = {}
         self.created_plots: list[FakeCreatedPlot] = []
         self.graph_records: dict[str, FakeCreatedPlot] = {}
+        self._graph_objects: dict[str, tuple[AdapterObject, ...]] = {}
         self.graph_styles: dict[str, dict[str, object]] = {}
         self.plot_styles: dict[tuple[str, str], dict[str, object]] = {}
         self.style_applications: list[FakeStyleApplication] = []
@@ -203,7 +204,7 @@ class FakeOriginAdapter:
         self.graph_styles[graph_name] = {}
         for plot_name in plot_names:
             self.plot_styles[(graph_name, plot_name)] = {}
-        self.objects.extend(
+        graph_objects = tuple(
             [
                 AdapterObject(ObjectType.GRAPH, graph_name),
                 AdapterObject(ObjectType.LAYER, layer_name, graph_name),
@@ -213,6 +214,8 @@ class FakeOriginAdapter:
                 for plot_name in plot_names
             ]
         )
+        self._graph_objects[graph_name] = graph_objects
+        self.objects.extend(graph_objects)
         self.dirty = True
         return CreatedGraph(graph_name, layer_name, plot_names)
 
@@ -357,8 +360,11 @@ class FakeOriginAdapter:
         self.graph_styles.pop(graph_name, None)
         for plot_name in record.plot_names:
             self.plot_styles.pop((graph_name, plot_name), None)
-        names = {graph_name, record.layer_name, *record.plot_names}
-        self.objects = [item for item in self.objects if item.origin_name not in names]
+        created_objects = self._graph_objects.pop(graph_name, ())
+        created_identities = {id(item) for item in created_objects}
+        self.objects = [
+            item for item in self.objects if id(item) not in created_identities
+        ]
 
     def save(self, path: Path) -> None:
         self._require_alive()
@@ -388,6 +394,7 @@ class FakeOriginAdapter:
         self.sheet_frames_by_identity.clear()
         self.created_plots.clear()
         self.graph_records.clear()
+        self._graph_objects.clear()
         self.graph_styles.clear()
         self.plot_styles.clear()
         self.style_applications.clear()

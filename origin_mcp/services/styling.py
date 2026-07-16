@@ -91,9 +91,9 @@ class GraphStylePatch(BaseModel):
     title: str | None = None
     x_title: str | None = None
     y_title: str | None = None
-    legend_visible: bool | None = None
-    x_grid_visible: bool | None = None
-    y_grid_visible: bool | None = None
+    legend_visible: bool | None = Field(default=None, strict=True)
+    x_grid_visible: bool | None = Field(default=None, strict=True)
+    y_grid_visible: bool | None = Field(default=None, strict=True)
     line_color: str | None = None
     line_style: LineStyle | None = None
     line_width: float | None = Field(default=None, ge=0, le=100)
@@ -114,9 +114,9 @@ class GraphStylePatch(BaseModel):
         mode="before",
     )
     @classmethod
-    def _reject_boolean_number(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("must be a number, not a boolean")
+    def _require_builtin_number(cls, value: object) -> object:
+        if value is not None and type(value) not in (int, float):
+            raise ValueError("must be a built-in integer or float")
         return value
 
     @field_validator("line_color", "symbol_color")

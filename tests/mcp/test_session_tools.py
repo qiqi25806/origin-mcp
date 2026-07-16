@@ -408,6 +408,14 @@ async def test_edit_graph_tool_schema_result_and_validation_envelopes(
             "origin_edit_graph",
             {"graph_id": graph_id, "patch": {"mystery_style": 1}},
         )
+        coerced_bool = await client.call_tool(
+            "origin_edit_graph",
+            {"graph_id": graph_id, "patch": {"legend_visible": 1}},
+        )
+        numeric_string = await client.call_tool(
+            "origin_edit_graph",
+            {"graph_id": graph_id, "patch": {"font_size": "12"}},
+        )
 
     assert edited.structuredContent["ok"] is True
     assert edited.structuredContent["data"]["graph_id"] == "graph-001"
@@ -419,6 +427,10 @@ async def test_edit_graph_tool_schema_result_and_validation_envelopes(
     assert invalid_color.structuredContent["error"]["code"] == "INVALID_PARAMETER"
     assert unknown.structuredContent["ok"] is False
     assert unknown.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+    assert coerced_bool.structuredContent["ok"] is False
+    assert coerced_bool.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+    assert numeric_string.structuredContent["ok"] is False
+    assert numeric_string.structuredContent["error"]["code"] == "INVALID_PARAMETER"
 
 
 @pytest.mark.asyncio

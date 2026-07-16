@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
@@ -54,6 +56,15 @@ async def _started_graph(
         )
     )
     return StylingService(manager), manager, selected, plotted.graph_id
+
+
+def test_nested_theme_values_are_immutable() -> None:
+    before = THEMES["publication"]["font_size"]
+
+    with pytest.raises(TypeError):
+        THEMES["publication"]["font_size"] = 999
+
+    assert THEMES["publication"]["font_size"] == before
 
 
 def test_graph_style_patch_is_partial_and_preserves_false_zero_and_empty_string() -> None:
@@ -120,6 +131,9 @@ def test_edit_request_maps_all_invalid_numeric_ranges_to_invalid_parameter(
         "canvas_width_inches",
         "canvas_height_inches",
         "x_min",
+        "x_max",
+        "y_min",
+        "y_max",
         "font_size",
         "line_width",
         "symbol_size",
@@ -128,6 +142,52 @@ def test_edit_request_maps_all_invalid_numeric_ranges_to_invalid_parameter(
 def test_numeric_style_fields_reject_boolean_values(field: str) -> None:
     with pytest.raises(OriginMCPError) as caught:
         edit_request_from_tool("graph-001", None, {field: True})
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["legend_visible", "x_grid_visible", "y_grid_visible"],
+)
+@pytest.mark.parametrize("value", [0, 1, "true", "false", "yes", "no"])
+def test_boolean_style_fields_reject_coercible_values(
+    field: str,
+    value: object,
+) -> None:
+    with pytest.raises(OriginMCPError) as caught:
+        edit_request_from_tool("graph-001", None, {field: value})
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "canvas_width_inches",
+        "canvas_height_inches",
+        "x_min",
+        "x_max",
+        "y_min",
+        "y_max",
+        "font_size",
+        "line_width",
+        "symbol_size",
+    ],
+)
+def test_numeric_style_fields_reject_numeric_strings(field: str) -> None:
+    with pytest.raises(OriginMCPError) as caught:
+        edit_request_from_tool("graph-001", None, {field: "1.5"})
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+
+
+@pytest.mark.parametrize("value", [Decimal("1.5"), np.float64(1.5)])
+def test_numeric_style_fields_reject_non_builtin_numeric_lookalikes(
+    value: object,
+) -> None:
+    with pytest.raises(OriginMCPError) as caught:
+        edit_request_from_tool("graph-001", None, {"font_size": value})
 
     assert caught.value.code is ErrorCode.INVALID_PARAMETER
 
