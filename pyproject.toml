@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "origin-mcp"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = ["mcp[cli]==1.28.1", "originpro==1.1.15", "pandas>=2.2,<3", "openpyxl>=3.1,<4", "pydantic>=2.8,<3"]
+
+[project.scripts]
+origin-mcp = "origin_mcp.server:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["origin: requires local OriginPro"]
