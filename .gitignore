@@ -1,0 +1,35 @@
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local configuration
+.venv/
+venv/
+env/
+.env
+origin-mcp.toml
+
+# IDE and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local experimental datasets and generated review artifacts
+8h-4slides/
+8h-6slides/
+
+# Origin runtime output
+origin_outputs/
+*.opju
+*.opj
+*.ogs.bak
+
+# Logs and temporary files
+logs/
+*.log
+*.tmp
+~$*
