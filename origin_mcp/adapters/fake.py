@@ -74,6 +74,9 @@ class FakeOriginAdapter:
             )
         self.close_calls.append(discard)
         self.alive = False
+        self.dirty = False
+        self.project_path = None
+        self.objects.clear()
 
     def probe(self) -> bool:
         self._require_alive()

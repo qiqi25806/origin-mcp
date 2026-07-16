@@ -1,8 +1,10 @@
 import asyncio
+from pathlib import Path
+import time
 
 import pytest
 
-from origin_mcp.adapters.base import AdapterObject, OriginAdapter
+from origin_mcp.adapters.base import AdapterObject, AdapterSession, OriginAdapter
 from origin_mcp.adapters.fake import FakeOriginAdapter
 from origin_mcp.errors import ErrorCode, OriginMCPError
 from origin_mcp.models import CloseAction, ObjectType
@@ -100,6 +102,64 @@ async def test_discard_closes_without_saving() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", [CloseAction.SAVE, CloseAction.DISCARD])
+async def test_successful_close_invalidates_session_registry(
+    tmp_path: Path,
+    action: CloseAction,
+) -> None:
+    adapter = FakeOriginAdapter(dirty=True)
+    registry = ObjectRegistry()
+    manager = SessionManager(
+        adapter,
+        visible=True,
+        timeout_seconds=2,
+        path_policy=PathPolicy([tmp_path]),
+        registry=registry,
+    )
+    session = await manager.start()
+    book = registry.register(session.session_id, ObjectType.BOOK, "Book1")
+    save_path = tmp_path / "saved.opju" if action is CloseAction.SAVE else None
+
+    await manager.close(action, save_path)
+
+    with pytest.raises(OriginMCPError) as stale_object:
+        registry.get(book.object_id)
+    assert stale_object.value.code is ErrorCode.OBJECT_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_late_close_completion_invalidates_manager_and_registry() -> None:
+    class SlowCloseAdapter(FakeOriginAdapter):
+        def close(self, discard: bool) -> None:
+            time.sleep(0.15)
+            super().close(discard)
+
+    adapter = SlowCloseAdapter(dirty=True)
+    registry = ObjectRegistry()
+    manager = SessionManager(
+        adapter,
+        visible=True,
+        timeout_seconds=0.04,
+        registry=registry,
+    )
+    session = await manager.start()
+    book = registry.register(session.session_id, ObjectType.BOOK, "Book1")
+
+    with pytest.raises(OriginMCPError) as exc:
+        await manager.close(CloseAction.DISCARD)
+    await asyncio.sleep(0.16)
+
+    assert exc.value.code is ErrorCode.OPERATION_TIMEOUT
+    assert adapter.alive is False
+    with pytest.raises(OriginMCPError) as stale_object:
+        registry.get(book.object_id)
+    assert stale_object.value.code is ErrorCode.OBJECT_NOT_FOUND
+    with pytest.raises(OriginMCPError) as stale_session:
+        await manager.status()
+    assert stale_session.value.code is ErrorCode.SESSION_UNAVAILABLE
+
+
+@pytest.mark.asyncio
 async def test_adapter_operations_are_serialized() -> None:
     adapter = FakeOriginAdapter(operation_delay=0.02)
     manager = SessionManager(adapter, visible=True, timeout_seconds=2)
@@ -122,6 +182,42 @@ async def test_operation_timeout_maps_to_stable_error_without_killing_origin() -
     assert exc.value.code is ErrorCode.OPERATION_TIMEOUT
     assert adapter.alive is True
     await asyncio.sleep(0.2)
+
+
+@pytest.mark.asyncio
+async def test_timed_out_worker_stays_serialized_until_its_thread_finishes() -> None:
+    adapter = FakeOriginAdapter(operation_delay=0.15)
+    manager = SessionManager(adapter, visible=True, timeout_seconds=0.04)
+    await manager.start()
+
+    with pytest.raises(OriginMCPError) as first_timeout:
+        await manager.run(adapter.probe)
+    second_operation = asyncio.create_task(manager.run(adapter.probe))
+    with pytest.raises(OriginMCPError) as second_timeout:
+        await second_operation
+    await asyncio.sleep(0.16)
+
+    assert first_timeout.value.code is ErrorCode.OPERATION_TIMEOUT
+    assert second_timeout.value.code is ErrorCode.OPERATION_TIMEOUT
+    assert adapter.max_concurrent_operations == 1
+
+
+@pytest.mark.asyncio
+async def test_late_start_completion_restores_manager_session_state() -> None:
+    class SlowStartAdapter(FakeOriginAdapter):
+        def start(self, visible: bool) -> AdapterSession:
+            time.sleep(0.15)
+            return super().start(visible)
+
+    adapter = SlowStartAdapter()
+    manager = SessionManager(adapter, visible=True, timeout_seconds=0.04)
+
+    with pytest.raises(OriginMCPError) as exc:
+        await manager.start()
+    await asyncio.sleep(0.16)
+
+    assert exc.value.code is ErrorCode.OPERATION_TIMEOUT
+    assert (await manager.status()).alive is True
 
 
 @pytest.mark.asyncio
@@ -171,3 +267,19 @@ def test_fake_adapter_tracks_lifecycle_and_project_state(tmp_path) -> None:
     adapter.close(discard=False)
 
     assert adapter.status().alive is False
+
+
+def test_fake_adapter_restart_starts_with_independent_project_state(tmp_path) -> None:
+    adapter = FakeOriginAdapter(dirty=True)
+    adapter.start(visible=True)
+    adapter.objects.append(AdapterObject(ObjectType.BOOK, "Book1"))
+    adapter.save(tmp_path / "first.opju")
+    adapter.dirty = True
+
+    adapter.close(discard=True)
+    restarted = adapter.start(visible=False)
+
+    assert restarted.session_id == "session-002"
+    assert adapter.status().dirty is False
+    assert adapter.status().project_path is None
+    assert adapter.list_objects() == []

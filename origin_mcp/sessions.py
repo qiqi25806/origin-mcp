@@ -33,9 +33,10 @@ class SessionManager:
         self._session: AdapterSession | None = None
 
     async def start(self) -> AdapterSession:
-        session = await self.run(lambda: self.adapter.start(self.visible))
-        self._session = session
-        return session
+        return await self._run(
+            lambda: self.adapter.start(self.visible),
+            on_success=self._adopt_session,
+        )
 
     async def status(self) -> AdapterStatus:
         self._require_session()
@@ -63,28 +64,82 @@ class SessionManager:
                 )
             validated_path = self.path_policy.require_output(save_path)
             await self.run(lambda: self.adapter.save(validated_path))
-            await self.run(lambda: self.adapter.close(discard=False))
-            self._session = None
+            await self._run(
+                lambda: self.adapter.close(discard=False),
+                on_success=self._complete_close,
+            )
             return
         if action is CloseAction.DISCARD:
-            await self.run(lambda: self.adapter.close(discard=True))
-            self._session = None
+            await self._run(
+                lambda: self.adapter.close(discard=True),
+                on_success=self._complete_close,
+            )
             return
         raise NotImplementedError
 
     async def run(self, operation: Callable[[], T]) -> T:
-        async with self._lock:
+        return await self._run(operation)
+
+    async def _run(
+        self,
+        operation: Callable[[], T],
+        *,
+        on_success: Callable[[T], None] | None = None,
+    ) -> T:
+        await self._lock.acquire()
+        worker = asyncio.create_task(asyncio.to_thread(operation))
+        try:
+            async with asyncio.timeout(self.timeout_seconds):
+                result = await asyncio.shield(worker)
+        except TimeoutError as exc:
+            self._reconcile_when_done(worker, on_success)
+            raise OriginMCPError(
+                ErrorCode.OPERATION_TIMEOUT,
+                f"Origin operation timed out after {self.timeout_seconds} seconds",
+            ) from exc
+        except BaseException:
+            if worker.done():
+                self._lock.release()
+            else:
+                self._reconcile_when_done(worker, on_success)
+            raise
+        else:
             try:
-                async with asyncio.timeout(self.timeout_seconds):
-                    result = await asyncio.to_thread(operation)
-            except TimeoutError as exc:
-                raise OriginMCPError(
-                    ErrorCode.OPERATION_TIMEOUT,
-                    f"Origin operation timed out after {self.timeout_seconds} seconds",
-                ) from exc
-            if isinstance(result, AdapterStatus) and not result.alive:
-                self._invalidate_current_session()
-            return result
+                self._reconcile_result(result)
+                if on_success is not None:
+                    on_success(result)
+                return result
+            finally:
+                self._lock.release()
+
+    def _reconcile_when_done(
+        self,
+        worker: asyncio.Task[T],
+        on_success: Callable[[T], None] | None,
+    ) -> None:
+        def finish(completed: asyncio.Task[T]) -> None:
+            try:
+                result = completed.result()
+            except BaseException:
+                pass
+            else:
+                self._reconcile_result(result)
+                if on_success is not None:
+                    on_success(result)
+            finally:
+                self._lock.release()
+
+        worker.add_done_callback(finish)
+
+    def _reconcile_result(self, result: object) -> None:
+        if isinstance(result, AdapterStatus) and not result.alive:
+            self._invalidate_current_session()
+
+    def _adopt_session(self, session: AdapterSession) -> None:
+        self._session = session
+
+    def _complete_close(self, _result: None) -> None:
+        self._invalidate_current_session()
 
     def _require_session(self) -> AdapterSession:
         if self._session is None:
