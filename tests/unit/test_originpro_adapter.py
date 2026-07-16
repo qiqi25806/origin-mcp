@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pandas as pd
 import pytest
+import pywintypes
 
 from origin_mcp.adapters import originpro as originpro_module
 from origin_mcp.adapters.originpro import OriginProAdapter
@@ -18,6 +20,9 @@ class FakeOriginProAPI:
         self.probe_error: RuntimeError | None = None
         self.saved_paths: list[str] = []
         self.show_calls: list[bool] = []
+        self.created_worksheets: list[FakeWorksheet] = []
+        self.new_sheet_error: RuntimeError | None = None
+        self.new_sheet_calls: list[tuple[str, str]] = []
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
@@ -46,6 +51,47 @@ class FakeOriginProAPI:
         self.exit_calls += 1
         if self.exit_error is not None:
             raise self.exit_error
+
+    def new_sheet(self, kind: str, lname: str = ""):
+        if self.new_sheet_error is not None:
+            raise self.new_sheet_error
+        assert kind == "w"
+        self.new_sheet_calls.append((kind, lname))
+        worksheet = FakeWorksheet("Book1")
+        self.created_worksheets.append(worksheet)
+        return worksheet
+
+
+class FakeBook:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.destroy_calls = 0
+        self.destroy_error: BaseException | None = None
+
+    def destroy(self) -> None:
+        self.destroy_calls += 1
+        if self.destroy_error is not None:
+            raise self.destroy_error
+
+
+class FakeWorksheet:
+    def __init__(self, book_name: str) -> None:
+        self.book = FakeBook(book_name)
+        self.name = "Sheet1"
+        self.from_df_calls: list[tuple[pd.DataFrame, bool]] = []
+        self.axis_calls: list[str] = []
+        self.from_df_error: BaseException | None = None
+
+    def from_df(self, frame: pd.DataFrame, addindex: bool) -> None:
+        self.from_df_calls.append((frame.copy(deep=True), addindex))
+        if self.from_df_error is not None:
+            raise self.from_df_error
+
+    def cols_axis(self, designation: str) -> None:
+        self.axis_calls.append(designation)
+
+    def get_book(self) -> FakeBook:
+        return self.book
 
 
 @pytest.fixture
@@ -149,3 +195,101 @@ def test_failed_exit_preserves_one_session_guard(
     assert close_error.value.code is ErrorCode.ORIGIN_ERROR
     assert start_error.value.code is ErrorCode.ORIGIN_ERROR
     assert origin_api.show_calls == [True]
+
+
+def test_import_table_uses_created_worksheet_short_names_and_roles(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    frame = pd.DataFrame({"Time": [0, 1], "Force": [2, 4], "Aux": [5, 6]})
+    frame.attrs["origin_roles"] = {"x": "Time", "y": ["Force"]}
+
+    imported = adapter.import_table(frame, "Requested book", "Requested sheet")
+
+    worksheet = origin_api.created_worksheets[0]
+    assert origin_api.new_sheet_calls == [("w", "Requested book")]
+    assert imported.book_name == "Book1"
+    assert imported.sheet_name == "Requested sheet"
+    assert worksheet.name == "Requested sheet"
+    assert worksheet.from_df_calls[0][1] is False
+    pd.testing.assert_frame_equal(worksheet.from_df_calls[0][0], frame)
+    assert worksheet.axis_calls == ["XYN"]
+    assert adapter.status().dirty is True
+
+
+def test_import_table_cleans_up_created_page_after_load_failure(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    frame = pd.DataFrame({"Time": [0], "Force": [1]})
+    worksheet = FakeWorksheet("Book1")
+    worksheet.from_df_error = RuntimeError("load failed")
+    origin_api.created_worksheets.append(worksheet)
+
+    def return_failing_sheet(kind: str, lname: str = "") -> FakeWorksheet:
+        assert kind == "w"
+        return worksheet
+
+    origin_api.new_sheet = return_failing_sheet
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.import_table(frame, "Requested book", "Requested sheet")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert worksheet.book.destroy_calls == 1
+
+
+def test_import_table_maps_com_error_and_cleans_up_created_page(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.from_df_error = pywintypes.com_error(
+        -2147467259,
+        "load failed",
+        None,
+        None,
+    )
+    origin_api.created_worksheets.append(worksheet)
+    origin_api.new_sheet = lambda kind, lname="": worksheet
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.import_table(
+            pd.DataFrame({"Time": [0], "Force": [1]}),
+            "Requested book",
+            "Requested sheet",
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert worksheet.book.destroy_calls == 1
+
+
+def test_import_table_reports_com_error_during_failed_import_cleanup(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.from_df_error = RuntimeError("load failed")
+    worksheet.book.destroy_error = pywintypes.com_error(
+        -2147467259,
+        "cleanup failed",
+        None,
+        None,
+    )
+    origin_api.created_worksheets.append(worksheet)
+    origin_api.new_sheet = lambda kind, lname="": worksheet
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.import_table(
+            pd.DataFrame({"Time": [0], "Force": [1]}),
+            "Requested book",
+            "Requested sheet",
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "cleanup also failed" in caught.value.message
+    assert worksheet.book.destroy_calls == 1

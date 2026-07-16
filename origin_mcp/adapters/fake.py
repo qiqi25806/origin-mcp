@@ -4,7 +4,15 @@ from pathlib import Path
 import threading
 import time
 
-from origin_mcp.adapters.base import AdapterObject, AdapterSession, AdapterStatus
+import pandas as pd
+
+from origin_mcp.adapters.base import (
+    AdapterObject,
+    AdapterSession,
+    AdapterStatus,
+    ImportedSheet,
+)
+from origin_mcp.models import ObjectType
 from origin_mcp.errors import ErrorCode, OriginMCPError
 
 
@@ -26,6 +34,8 @@ class FakeOriginAdapter:
         self.objects: list[AdapterObject] = []
         self.saved_paths: list[Path] = []
         self.close_calls: list[bool] = []
+        self.imported_frames: list[pd.DataFrame] = []
+        self.imported_names: list[tuple[str, str]] = []
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -61,6 +71,31 @@ class FakeOriginAdapter:
         self._require_alive()
         return list(self.objects)
 
+    def import_table(
+        self,
+        frame: pd.DataFrame,
+        book_name: str,
+        sheet_name: str,
+    ) -> ImportedSheet:
+        self._require_alive()
+        sequence = len(self.imported_frames) + 1
+        origin_book_name = f"Book{sequence}"
+        origin_sheet_name = sheet_name or "Sheet1"
+        self.imported_frames.append(frame)
+        self.imported_names.append((book_name, sheet_name))
+        self.objects.extend(
+            (
+                AdapterObject(ObjectType.BOOK, origin_book_name),
+                AdapterObject(
+                    ObjectType.SHEET,
+                    origin_sheet_name,
+                    origin_book_name,
+                ),
+            )
+        )
+        self.dirty = True
+        return ImportedSheet(origin_book_name, origin_sheet_name)
+
     def save(self, path: Path) -> None:
         self._require_alive()
         normalized = Path(path).resolve(strict=False)
@@ -81,6 +116,8 @@ class FakeOriginAdapter:
         self.dirty = False
         self.project_path = None
         self.objects.clear()
+        self.imported_frames.clear()
+        self.imported_names.clear()
 
     def probe(self) -> bool:
         self._require_alive()

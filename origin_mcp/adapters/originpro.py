@@ -3,13 +3,20 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
+import pandas as pd
 import originpro as op
+import pywintypes
 
-from origin_mcp.adapters.base import AdapterObject, AdapterSession, AdapterStatus
+from origin_mcp.adapters.base import (
+    AdapterObject,
+    AdapterSession,
+    AdapterStatus,
+    ImportedSheet,
+)
 from origin_mcp.errors import ErrorCode, OriginMCPError
 
 
-_COM_EXCEPTIONS = (OSError, RuntimeError)
+_COM_EXCEPTIONS = (OSError, RuntimeError, pywintypes.com_error)
 
 
 class OriginProAdapter:
@@ -81,6 +88,50 @@ class OriginProAdapter:
     def list_objects(self) -> list[AdapterObject]:
         self._require_responsive()
         return []
+
+    def import_table(
+        self,
+        frame: pd.DataFrame,
+        book_name: str,
+        sheet_name: str,
+    ) -> ImportedSheet:
+        self._require_responsive()
+        book = None
+        try:
+            worksheet = op.new_sheet("w", lname=book_name)
+            if worksheet is None:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin did not create a worksheet for the import",
+                )
+            book = worksheet.get_book()
+            worksheet.name = sheet_name
+            worksheet.from_df(frame, addindex=False)
+            roles = frame.attrs.get("origin_roles", {})
+            x = roles.get("x")
+            y = set(roles.get("y", []))
+            if x is not None or y:
+                designations = "".join(
+                    "X" if column == x else "Y" if column in y else "N"
+                    for column in frame.columns
+                )
+                worksheet.cols_axis(designations)
+        except OriginMCPError:
+            if book is not None:
+                self._destroy_failed_import(book)
+            raise
+        except _COM_EXCEPTIONS as exc:
+            cleanup_error = self._destroy_failed_import(book)
+            message = f"Origin failed to import the data table: {exc}"
+            if cleanup_error is not None:
+                message += f"; cleanup also failed: {cleanup_error}"
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from exc
+
+        self._mark_dirty()
+        return ImportedSheet(
+            book_name=book.name,
+            sheet_name=worksheet.name,
+        )
 
     def save(self, path: Path) -> None:
         self._require_responsive()
@@ -163,3 +214,13 @@ class OriginProAdapter:
         self._visible = False
         self._project_path = None
         self._dirty = False
+
+    @staticmethod
+    def _destroy_failed_import(book: object | None) -> BaseException | None:
+        if book is None:
+            return None
+        try:
+            book.destroy()
+        except _COM_EXCEPTIONS as exc:
+            return exc
+        return None

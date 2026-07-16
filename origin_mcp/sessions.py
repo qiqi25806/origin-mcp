@@ -132,6 +132,24 @@ class SessionManager:
             )
         return await self._run(operation)
 
+    async def run_for_session(self, operation: Callable[[str], T]) -> T:
+        """Run one serialized operation against the authoritative session."""
+        self._require_session()
+        if self._cleanup_pending:
+            raise OriginMCPError(
+                ErrorCode.SESSION_UNAVAILABLE,
+                "Origin session is available only for discard cleanup",
+            )
+
+        def current_operation() -> T:
+            session = self._require_session()
+            return operation(session.session_id)
+
+        return await self._run(
+            current_operation,
+            before_worker=self._require_session,
+        )
+
     async def _run(
         self,
         operation: Callable[[], T],

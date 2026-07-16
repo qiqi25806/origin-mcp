@@ -19,6 +19,7 @@ FOUNDATION_TOOLS = {
     "origin_get_status",
     "origin_close_session",
     "origin_list_objects",
+    "origin_import_data",
 }
 CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
 WORKTREE = Path(__file__).resolve().parents[2]
@@ -98,6 +99,45 @@ async def test_origin_errors_return_failure_envelopes(settings: Settings) -> Non
 
     assert result.structuredContent["ok"] is False
     assert result.structuredContent["error"]["code"] == "SESSION_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_import_data_tool_returns_structured_result(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force\n0,1\n1,3\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool(
+            "origin_import_data",
+            {
+                "path": str(source),
+                "columns": ["Time", "Force"],
+                "x": "Time",
+                "y": ["Force"],
+            },
+        )
+
+    assert result.structuredContent == {
+        "ok": True,
+        "data": {
+            "book_id": "book-001",
+            "sheet_id": "sheet-001",
+            "columns": ["Time", "Force"],
+            "row_count": 2,
+            "x": "Time",
+            "y": ["Force"],
+        },
+        "warnings": [],
+        "origin_messages": [],
+        "error": None,
+    }
 
 
 @pytest.mark.asyncio

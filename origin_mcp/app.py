@@ -12,6 +12,7 @@ from origin_mcp.errors import OriginMCPError
 from origin_mcp.models import CloseAction, ObjectType, SessionInfo, ToolEnvelope
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
+from origin_mcp.services.data import DataService, ImportRequest
 from origin_mcp.sessions import SessionManager
 
 
@@ -29,6 +30,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     )
     app = FastMCP("Origin MCP", json_response=True)
     start_lock = asyncio.Lock()
+    data_service = DataService(manager)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -89,6 +91,30 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         try:
             objects = await manager.list_objects(object_type)
             return ToolEnvelope.success(objects).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_import_data")
+    async def origin_import_data(
+        path: str,
+        worksheet: str | int | None = None,
+        header_row: int = 0,
+        columns: list[str] | None = None,
+        x: str | None = None,
+        y: list[str] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            result = await data_service.import_data(
+                ImportRequest(
+                    path=Path(path),
+                    worksheet=worksheet,
+                    header_row=header_row,
+                    columns=columns,
+                    x=x,
+                    y=[] if y is None else y,
+                )
+            )
+            return ToolEnvelope.success(result).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()
 

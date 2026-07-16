@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+import pandas as pd
+
 from origin_mcp.models import ObjectType
 
 
@@ -31,6 +33,12 @@ class AdapterObject:
     parent_origin_name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ImportedSheet:
+    book_name: str
+    sheet_name: str
+
+
 @runtime_checkable
 class OriginAdapter(Protocol):
     def start(self, visible: bool) -> AdapterSession: ...
@@ -38,6 +46,13 @@ class OriginAdapter(Protocol):
     def status(self) -> AdapterStatus: ...
 
     def list_objects(self) -> list[AdapterObject]: ...
+
+    def import_table(
+        self,
+        frame: pd.DataFrame,
+        book_name: str,
+        sheet_name: str,
+    ) -> ImportedSheet: ...
 
     def save(self, path: Path) -> None: ...
 
