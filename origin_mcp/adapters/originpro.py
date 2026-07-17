@@ -656,26 +656,7 @@ class OriginProAdapter:
                     ErrorCode.ORIGIN_ERROR,
                     f"Origin failed to export graph {graph_name} to {target}",
                 )
-            written_path = Path(written).resolve(strict=False)
-            target_path = target.resolve(strict=False)
-            if written_path != target_path:
-                equivalent_tiff_path = (
-                    format == "tiff"
-                    and written_path.parent == target_path.parent
-                    and written_path.stem == target_path.stem
-                    and written_path.suffix.lower() in {".tif", ".tiff"}
-                    and target_path.suffix.lower() in {".tif", ".tiff"}
-                )
-                if equivalent_tiff_path:
-                    try:
-                        written_path.replace(target_path)
-                    except OSError as exc:
-                        raise OriginMCPError(
-                            ErrorCode.ORIGIN_ERROR,
-                            "Origin TIFF output could not be moved to the requested "
-                            f"path {target}: {exc}",
-                        ) from exc
-                    return
+            if Path(written).resolve(strict=False) != target.resolve(strict=False):
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin exported the graph to an unexpected path: "

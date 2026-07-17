@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import threading
 
@@ -91,7 +92,14 @@ async def test_export_normalizes_paths_and_calls_adapter_for_all_formats(
         "transparent": False,
     }
     assert adapter.export_calls[-1].graph_name == "Graph1"
-    assert adapter.export_calls[-1].path == normalized
+    adapter_path = adapter.export_calls[-1].path
+    if image_format is ExportFormat.TIFF and normalized.suffix.lower() == ".tiff":
+        assert adapter_path.parent == normalized.parent
+        assert adapter_path.suffix.lower() == ".tif"
+        assert ".origin-mcp-" in adapter_path.name
+        assert not adapter_path.exists()
+    else:
+        assert adapter_path == normalized
     assert adapter.export_calls[-1].format == expected_adapter_format
     assert adapter.export_calls[-1].width is None
     assert normalized.stat().st_size > 0
@@ -346,6 +354,170 @@ class _UnexpectedFailingExportAdapter(FakeOriginAdapter):
     ) -> None:
         path.write_bytes(b"partial")
         raise RuntimeError("unexpected adapter defect")
+
+
+class _OriginCanonicalizingTiffAdapter(FakeOriginAdapter):
+    def export_graph(
+        self,
+        graph_name: str,
+        path: Path,
+        format: str,
+        width: int | None,
+    ) -> None:
+        if format == "tiff" and path.suffix.lower() == ".tiff":
+            path.with_suffix(".tif").write_bytes(b"real Origin TIFF export")
+            return
+        super().export_graph(graph_name, path, format, width)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite", [False, True])
+async def test_tiff_export_never_authorizes_or_overwrites_existing_tif_sibling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overwrite: bool,
+) -> None:
+    adapter = _OriginCanonicalizingTiffAdapter()
+    service, manager, _, graph_id = await _started_service(tmp_path, adapter)
+    target = tmp_path / "plot.tiff"
+    sibling = tmp_path / "plot.tif"
+    sibling.write_bytes(b"protected sibling")
+    if overwrite:
+        target.write_bytes(b"old target")
+    policy_calls: list[tuple[Path, bool]] = []
+    assert manager.path_policy is not None
+    real_require_output = manager.path_policy.require_output
+
+    def record_require_output(path: Path, overwrite: bool = False) -> Path:
+        policy_calls.append((Path(path), overwrite))
+        return real_require_output(path, overwrite)
+
+    monkeypatch.setattr(manager.path_policy, "require_output", record_require_output)
+
+    await service.export_graph(
+        ExportRequest(
+            graph_id=graph_id,
+            path=target,
+            format=ExportFormat.TIFF,
+            overwrite=overwrite,
+        )
+    )
+
+    assert sibling.read_bytes() == b"protected sibling"
+    assert target.is_file() and target.stat().st_size > 0
+    staging_calls = [
+        path.resolve(strict=False)
+        for path, _ in policy_calls
+        if path.suffix.lower() == ".tif" and path.name != sibling.name
+    ]
+    assert len(staging_calls) == 1
+    staging = staging_calls[0]
+    assert staging.parent == target.parent
+    assert ".origin-mcp-" in staging.name
+    assert not staging.exists()
+    assert adapter.export_calls[-1].path == staging
+    assert list(tmp_path.glob(".*.origin-mcp-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_tiff_export_does_not_follow_existing_tif_sibling_reparse_point(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-outside-sentinel.bin"
+    outside.write_bytes(b"outside sentinel")
+    sibling = tmp_path / "plot.tif"
+    try:
+        sibling.symlink_to(outside)
+    except OSError:
+        os.link(outside, sibling)
+    service, _, _, graph_id = await _started_service(
+        tmp_path, _OriginCanonicalizingTiffAdapter()
+    )
+
+    try:
+        await service.export_graph(
+            ExportRequest(
+                graph_id=graph_id,
+                path=tmp_path / "plot.tiff",
+                format=ExportFormat.TIFF,
+            )
+        )
+
+        assert outside.read_bytes() == b"outside sentinel"
+    finally:
+        sibling.unlink(missing_ok=True)
+        outside.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_tiff_staging_commit_permission_failure_restores_exact_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _, _, graph_id = await _started_service(tmp_path)
+    target = tmp_path / "plot.tiff"
+    target.write_bytes(b"original target")
+    real_replace = Path.replace
+
+    def deny_staging_commit(path: Path, destination: Path) -> Path:
+        if path.suffix.lower() == ".tif" and ".origin-mcp-" in path.name:
+            raise PermissionError("TIFF staging commit denied")
+        return real_replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", deny_staging_commit)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.export_graph(
+            ExportRequest(
+                graph_id=graph_id,
+                path=target,
+                format=ExportFormat.TIFF,
+                overwrite=True,
+            )
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert isinstance(caught.value.__cause__, PermissionError)
+    assert "TIFF staging commit denied" in caught.value.message
+    assert target.read_bytes() == b"original target"
+    assert list(tmp_path.glob(".*.origin-mcp-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_tiff_unexpected_staging_cleanup_does_not_replace_primary_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _, _, graph_id = await _started_service(
+        tmp_path, _PartialFailingExportAdapter()
+    )
+    real_unlink = Path.unlink
+    denied = False
+
+    def fail_staging_unlink(path: Path, *args, **kwargs) -> None:
+        nonlocal denied
+        if not denied and path.suffix.lower() == ".tif" and ".origin-mcp-" in path.name:
+            denied = True
+            raise RuntimeError("unexpected TIFF staging cleanup defect")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_staging_unlink)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.export_graph(
+            ExportRequest(
+                graph_id=graph_id,
+                path=tmp_path / "plot.tiff",
+                format=ExportFormat.TIFF,
+            )
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "export failed" in caught.value.message
+    assert "unexpected TIFF staging cleanup defect" in caught.value.message
+    leftovers = list(tmp_path.glob(".*.origin-mcp-*.tif"))
+    assert len(leftovers) == 1
+    real_unlink(leftovers[0])
 
 
 @pytest.mark.parametrize(

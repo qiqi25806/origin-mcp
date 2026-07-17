@@ -194,14 +194,24 @@ class ExportService:
                     f"Origin object not found: {request.graph_id}",
                 )
 
-            self._write_transactionally(
+            operation = lambda: self._manager.adapter.export_graph(
+                graph.origin_name,
                 target,
-                lambda: self._manager.adapter.export_graph(
+                request.format.value,
+                request.width,
+            )
+            if (
+                request.format is ExportFormat.TIFF
+                and target.suffix.lower() == ".tiff"
+            ):
+                operation = lambda: self._export_tiff_through_staging(
                     graph.origin_name,
                     target,
-                    request.format.value,
                     request.width,
-                ),
+                )
+            self._write_transactionally(
+                target,
+                operation,
                 description="graph export",
                 overwrite=request.overwrite,
             )
@@ -217,6 +227,84 @@ class ExportService:
             )
 
         return await self._manager.run_for_session(export_for_session)
+
+    def _export_tiff_through_staging(
+        self,
+        graph_name: str,
+        target: Path,
+        width: int | None,
+    ) -> None:
+        policy = self._manager.path_policy
+        if policy is None:
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "A configured output path policy is required",
+            )
+        candidate = target.with_name(
+            f".{target.name}.origin-mcp-{uuid4().hex}.tif"
+        )
+        staging = policy.require_output(candidate, overwrite=False)
+        if staging.parent != target.parent:
+            raise OriginMCPError(
+                ErrorCode.PATH_NOT_ALLOWED,
+                "Origin TIFF staging path must remain beside the requested output",
+            )
+        try:
+            staging.touch(exist_ok=False)
+        except FileExistsError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin TIFF staging path already exists: {staging}",
+            ) from exc
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Could not reserve Origin TIFF staging output: {staging}: {exc}",
+            ) from exc
+
+        try:
+            self._manager.adapter.export_graph(
+                graph_name,
+                staging,
+                ExportFormat.TIFF.value,
+                width,
+            )
+            if staging.is_symlink() or not staging.is_file() or staging.stat().st_size <= 0:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin graph export did not create a task-owned non-empty "
+                    f"TIFF staging file: {staging}",
+                )
+            try:
+                staging.replace(target)
+            except OSError as exc:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Could not commit Origin TIFF staging output to {target}: {exc}",
+                ) from exc
+        except BaseException as exc:
+            cleanup_error = self._remove_tiff_staging(staging)
+            if cleanup_error is not None:
+                diagnostic = (
+                    "TIFF staging cleanup also failed: "
+                    f"{cleanup_error}"
+                )
+                if isinstance(exc, OriginMCPError):
+                    raise OriginMCPError(
+                        exc.code,
+                        f"{exc.message}; {diagnostic}",
+                    ) from exc
+                exc.add_note(diagnostic)
+            raise
+
+    @staticmethod
+    def _remove_tiff_staging(staging: Path) -> BaseException | None:
+        try:
+            if staging.is_symlink() or staging.exists():
+                staging.unlink()
+        except BaseException as exc:
+            return exc
+        return None
 
     async def save_project(
         self,

@@ -134,6 +134,9 @@ async def test_real_origin_import_plot_inspect_style_save_and_export(
         assert project_path.read_bytes() != b"stale project"
 
         exported_paths: dict[ExportFormat, Path] = {}
+        protected_tif_sibling = tmp_path / "force-workflow.tif"
+        protected_tif_sibling.write_bytes(b"protected TIFF sibling")
+        protected_tif_hash = _sha256(protected_tif_sibling)
         for export_format, suffix in (
             (ExportFormat.PNG, ".png"),
             (ExportFormat.TIFF, ".tiff"),
@@ -157,6 +160,8 @@ async def test_real_origin_import_plot_inspect_style_save_and_export(
             exported_paths[export_format] = target
 
         assert set(exported_paths) == set(ExportFormat)
+        assert protected_tif_sibling.read_bytes() == b"protected TIFF sibling"
+        assert _sha256(protected_tif_sibling) == protected_tif_hash
         assert {path: _sha256(path) for path in source_hashes} == source_hashes
     finally:
         if started:

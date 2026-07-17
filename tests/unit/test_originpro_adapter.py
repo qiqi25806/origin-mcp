@@ -983,7 +983,7 @@ def test_raster_export_rejects_empty_save_fig_result(
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
 
 
-def test_tiff_export_moves_origin_canonical_tif_output_to_requested_tiff(
+def test_tiff_export_rejects_origin_canonical_sibling_without_moving_it(
     origin_api: FakeOriginProAPI,
     tmp_path: Path,
 ) -> None:
@@ -994,41 +994,14 @@ def test_tiff_export_moves_origin_canonical_tif_output_to_requested_tiff(
     canonical = target.with_suffix(".tif")
     graph.save_fig_result = str(canonical)
     origin_api.graphs[graph.name] = graph
-
-    adapter.export_graph("Graph1", target, "tiff", None)
-
-    assert target.read_bytes() == b"fake figure"
-    assert not canonical.exists()
-
-
-def test_tiff_canonical_output_move_failure_maps_to_origin_error(
-    origin_api: FakeOriginProAPI,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    adapter = OriginProAdapter()
-    adapter.start(visible=False)
-    graph = FakeGraph("Graph1")
-    target = tmp_path / "force.tiff"
-    canonical = target.with_suffix(".tif")
-    graph.save_fig_result = str(canonical)
-    origin_api.graphs[graph.name] = graph
-    real_replace = Path.replace
-
-    def deny_canonical_move(path: Path, destination: Path) -> Path:
-        if path == canonical:
-            raise PermissionError("canonical TIFF move denied")
-        return real_replace(path, destination)
-
-    monkeypatch.setattr(Path, "replace", deny_canonical_move)
 
     with pytest.raises(OriginMCPError) as caught:
         adapter.export_graph("Graph1", target, "tiff", None)
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
-    assert isinstance(caught.value.__cause__, PermissionError)
-    assert "canonical TIFF move denied" in caught.value.message
+    assert "unexpected path" in caught.value.message
     assert canonical.read_bytes() == b"fake figure"
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("image_format", ["pdf", "svg"])
