@@ -19,6 +19,15 @@ from origin_mcp.models import (
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 from origin_mcp.services.data import DataService, import_request_from_tool
+from origin_mcp.services.export import (
+    ExportFormatToolValue,
+    ExportService,
+    OptionalStrictIntegerToolValue,
+    StrictBooleanToolValue,
+    StrictStringToolValue,
+    export_request_from_tool,
+    save_project_request_from_tool,
+)
 from origin_mcp.services.inspection import InspectionService
 from origin_mcp.services.plotting import PlottingService, plot_request_from_tool
 from origin_mcp.services.styling import (
@@ -48,6 +57,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     plotting_service = PlottingService(manager)
     inspection_service = InspectionService(manager)
     styling_service = StylingService(manager)
+    export_service = ExportService(manager)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -189,5 +199,70 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
             return ToolEnvelope.success(result).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()
+
+    @app.tool(name="origin_export_graph")
+    async def origin_export_graph(
+        graph_id: StrictStringToolValue,
+        path: StrictStringToolValue,
+        format: ExportFormatToolValue,
+        dpi: OptionalStrictIntegerToolValue = None,
+        width: OptionalStrictIntegerToolValue = None,
+        height: OptionalStrictIntegerToolValue = None,
+        transparent: StrictBooleanToolValue = False,
+        overwrite: StrictBooleanToolValue = False,
+    ) -> dict[str, Any]:
+        """Export a registered graph to PNG, TIFF, PDF, or SVG.
+
+        Width is pixels and is supported only for PNG/TIFF. Installed
+        originpro 1.1.15 does not support the dpi, height, or transparent
+        fields through the required export APIs; non-default requests are
+        rejected instead of being silently ignored.
+        """
+        try:
+            result = await export_service.export_graph(
+                export_request_from_tool(
+                    graph_id=graph_id,
+                    path=path,
+                    format=format,
+                    dpi=dpi,
+                    width=width,
+                    height=height,
+                    transparent=transparent,
+                    overwrite=overwrite,
+                )
+            )
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_save_project")
+    async def origin_save_project(
+        path: StrictStringToolValue,
+        overwrite: StrictBooleanToolValue = False,
+    ) -> dict[str, Any]:
+        """Save the active project as a non-empty OPJU file without closing."""
+        try:
+            request = save_project_request_from_tool(
+                path=path, overwrite=overwrite
+            )
+            result = await export_service.save_project(
+                request.path, request.overwrite
+            )
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    # FastMCP's default dynamic argument models ignore unknown fields. Close
+    # only these two strict public boundaries and regenerate their advertised
+    # schemas so runtime behavior and JSON Schema agree.
+    for tool_name in ("origin_export_graph", "origin_save_project"):
+        tool = app._tool_manager.get_tool(tool_name)
+        if tool is None:
+            raise RuntimeError(f"Registered MCP tool is unavailable: {tool_name}")
+        tool.fn_metadata.arg_model.model_config["extra"] = "forbid"
+        tool.fn_metadata.arg_model.model_rebuild(force=True)
+        tool.parameters = tool.fn_metadata.arg_model.model_json_schema(
+            by_alias=True
+        )
 
     return app

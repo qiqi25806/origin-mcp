@@ -24,6 +24,8 @@ FOUNDATION_TOOLS = {
     "origin_create_plot",
     "origin_inspect_graph",
     "origin_edit_graph",
+    "origin_export_graph",
+    "origin_save_project",
 }
 CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
 WORKTREE = Path(__file__).resolve().parents[2]
@@ -431,6 +433,196 @@ async def test_edit_graph_tool_schema_result_and_validation_envelopes(
     assert coerced_bool.structuredContent["error"]["code"] == "INVALID_PARAMETER"
     assert numeric_string.structuredContent["ok"] is False
     assert numeric_string.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
+async def test_export_graph_tool_schema_and_structured_envelopes(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "export.csv"
+    source.write_text("X,Y\n0,1\n1,2\n", encoding="utf-8")
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["origin_export_graph"].inputSchema
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["graph_id", "path", "format"]
+        assert set(schema["properties"]) == {
+            "graph_id",
+            "path",
+            "format",
+            "dpi",
+            "width",
+            "height",
+            "transparent",
+            "overwrite",
+        }
+        format_schema = schema["properties"]["format"]
+        if "$ref" in format_schema:
+            format_schema = schema["$defs"][format_schema["$ref"].rsplit("/", 1)[-1]]
+        assert format_schema["enum"] == ["png", "tiff", "pdf", "svg"]
+
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "X", "y": ["Y"]},
+        )
+        plotted = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "line",
+                "x": "X",
+                "y": ["Y"],
+                "theme": "origin_default",
+            },
+        )
+        graph_id = plotted.structuredContent["data"]["graph_id"]
+        exported = await client.call_tool(
+            "origin_export_graph",
+            {
+                "graph_id": graph_id,
+                "path": str(tmp_path / "plot.PNG"),
+                "format": "png",
+                "width": 800,
+            },
+        )
+        unsupported = await client.call_tool(
+            "origin_export_graph",
+            {
+                "graph_id": graph_id,
+                "path": str(tmp_path / "bad.svg"),
+                "format": "svg",
+                "width": 800,
+            },
+        )
+
+    assert exported.structuredContent == {
+        "ok": True,
+        "data": {
+            "path": str((tmp_path / "plot.PNG").resolve()),
+            "format": "png",
+            "settings": {
+                "dpi": None,
+                "width": 800,
+                "height": None,
+                "transparent": False,
+            },
+        },
+        "warnings": [],
+        "origin_messages": [],
+        "error": None,
+    }
+    assert unsupported.structuredContent["ok"] is False
+    assert unsupported.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
+async def test_save_project_tool_saves_without_closing_and_returns_envelopes(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    adapter = FakeOriginAdapter(dirty=True)
+    app = create_app(settings, adapter)
+    target = tmp_path / "session.OPJU"
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["origin_save_project"].inputSchema
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["path"]
+        assert set(schema["properties"]) == {"path", "overwrite"}
+        await client.call_tool("origin_start_session", {"visible": False})
+        saved = await client.call_tool(
+            "origin_save_project", {"path": str(target)}
+        )
+        status = await client.call_tool("origin_get_status", {})
+        invalid = await client.call_tool(
+            "origin_save_project", {"path": str(tmp_path / "bad.opj")}
+        )
+
+    assert saved.structuredContent == {
+        "ok": True,
+        "data": {"path": str(target.resolve())},
+        "warnings": [],
+        "origin_messages": [],
+        "error": None,
+    }
+    assert status.structuredContent["data"]["alive"] is True
+    assert status.structuredContent["data"]["dirty"] is False
+    assert adapter.close_calls == []
+    assert invalid.structuredContent["ok"] is False
+    assert invalid.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
+async def test_export_and_save_tools_strictly_validate_raw_top_level_inputs(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    app = create_app(settings, FakeOriginAdapter())
+    valid_export = {
+        "graph_id": "graph-001",
+        "path": str(tmp_path / "plot.png"),
+        "format": "png",
+    }
+    invalid_export_values = [
+        ("graph_id", 1),
+        ("path", 1),
+        ("format", 1),
+        ("dpi", "300"),
+        ("dpi", True),
+        ("width", "800"),
+        ("width", False),
+        ("height", "480"),
+        ("height", True),
+        ("transparent", 1),
+        ("transparent", "false"),
+        ("overwrite", 0),
+        ("overwrite", "true"),
+    ]
+    invalid_save_values = [
+        {"path": 1},
+        {"path": str(tmp_path / "project.opju"), "overwrite": 1},
+        {"path": str(tmp_path / "project.opju"), "overwrite": "false"},
+    ]
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        export_results = []
+        for field, value in invalid_export_values:
+            arguments = dict(valid_export)
+            arguments[field] = value
+            export_results.append(
+                await client.call_tool("origin_export_graph", arguments)
+            )
+        save_results = [
+            await client.call_tool("origin_save_project", arguments)
+            for arguments in invalid_save_values
+        ]
+        unknown_export = await client.call_tool(
+            "origin_export_graph", {**valid_export, "unknown": 1}
+        )
+        unknown_save = await client.call_tool(
+            "origin_save_project",
+            {"path": str(tmp_path / "project.opju"), "unknown": 1},
+        )
+
+    for result in [*export_results, *save_results]:
+        assert result.structuredContent["ok"] is False
+        assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+    assert unknown_export.isError is True
+    assert unknown_export.structuredContent is None
+    assert unknown_save.isError is True
+    assert unknown_save.structuredContent is None
 
 
 @pytest.mark.asyncio

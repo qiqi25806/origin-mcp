@@ -20,6 +20,9 @@ class FakeOriginProAPI:
         self.exit_error: RuntimeError | None = None
         self.probe_error: RuntimeError | None = None
         self.saved_paths: list[str] = []
+        self.save_result = True
+        self.save_writes_output = True
+        self.save_output = b"fake Origin project"
         self.show_calls: list[bool] = []
         self.created_worksheets: list[FakeWorksheet] = []
         self.new_sheet_error: RuntimeError | None = None
@@ -32,6 +35,8 @@ class FakeOriginProAPI:
         self.find_graph_calls: list[str] = []
         self.lt_int_calls: list[str] = []
         self.ocolor_calls: list[str] = []
+        self.lt_set_str_calls: list[tuple[str, str]] = []
+        self.lt_strings: dict[str, str] = {}
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
@@ -53,7 +58,15 @@ class FakeOriginProAPI:
 
     def save(self, path: str) -> bool:
         self.saved_paths.append(path)
-        self.modified = False
+        if self.save_result:
+            if self.save_writes_output:
+                Path(path).write_bytes(self.save_output)
+            self.modified = False
+        return self.save_result
+
+    def LT_set_str(self, name: str, value: str) -> bool:
+        self.lt_set_str_calls.append((name, value))
+        self.lt_strings[name] = value
         return True
 
     def exit(self) -> None:
@@ -258,6 +271,12 @@ class FakeGraph:
         self.obj = self
         self.width_calls: list[float] = []
         self.height_calls: list[float] = []
+        self.activate_calls = 0
+        self.lt_execute_calls: list[str] = []
+        self.lt_execute_error: BaseException | None = None
+        self.save_fig_calls: list[dict[str, object]] = []
+        self.save_fig_result: str | None = None
+        self.save_fig_error: BaseException | None = None
 
     def __getitem__(self, index: int) -> FakeGraphLayer:
         assert index == 0
@@ -279,6 +298,23 @@ class FakeGraph:
         self.destroy_calls += 1
         if self.destroy_error is not None:
             raise self.destroy_error
+
+    def activate(self) -> None:
+        self.activate_calls += 1
+
+    def LT_execute(self, command: str) -> None:
+        self.lt_execute_calls.append(command)
+        if self.lt_execute_error is not None:
+            raise self.lt_execute_error
+
+    def save_fig(self, path: str, **kwargs: object) -> str:
+        self.save_fig_calls.append({"path": path, **kwargs})
+        if self.save_fig_error is not None:
+            raise self.save_fig_error
+        result = path if self.save_fig_result is None else self.save_fig_result
+        if result:
+            Path(path).write_bytes(b"fake figure")
+        return result
 
     def SetWidth(self, value: float) -> None:
         self.width_calls.append(value)
@@ -341,6 +377,59 @@ def test_save_clears_dirty_state_and_allows_non_discard_close(
 
     assert origin_api.saved_paths == [str(save_path)]
     assert origin_api.exit_calls == 1
+
+
+def test_failed_save_does_not_clear_dirty_state(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    adapter._mark_dirty()
+    origin_api.save_result = False
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.save(tmp_path / "failed.opju")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert adapter.status().dirty is True
+
+
+@pytest.mark.parametrize("output", [None, b""])
+def test_save_true_without_nonempty_output_does_not_clear_dirty_state(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    output: bytes | None,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    adapter._mark_dirty()
+    origin_api.save_writes_output = output is not None
+    if output is not None:
+        origin_api.save_output = output
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.save(tmp_path / "invalid.opju")
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert adapter.status().dirty is True
+
+
+def test_project_save_rollback_marks_dirty_and_keeps_target_path(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    target = tmp_path / "project.opju"
+    adapter.save(target)
+
+    adapter.mark_project_save_rolled_back(target)
+
+    status = adapter.status()
+    assert status.dirty is True
+    assert status.project_path == target.resolve(strict=False)
+    assert origin_api.saved_paths == [str(target)]
 
 
 def test_probe_failure_still_allows_explicit_discard_cleanup(
@@ -803,13 +892,14 @@ def test_edit_graph_line_color_does_not_overwrite_symbol_edge_color(
 
 def test_edit_graph_reports_midway_property_failure_context(
     origin_api: FakeOriginProAPI,
+    tmp_path: Path,
 ) -> None:
     adapter = OriginProAdapter()
     adapter.start(visible=False)
     origin_api.worksheets["SourceSheet"] = FakeWorksheet("Book1")
     adapter.create_plot("SourceSheet", PlotType.LINE, "Time", ["Force"], None)
     graph = origin_api.graphs["Graph1"]
-    adapter.save(Path("clean-before-failure.opju"))
+    adapter.save(tmp_path / "clean-before-failure.opju")
     assert adapter.status().dirty is False
     failure = pywintypes.com_error(-2147467259, "line failed", None, None)
     graph.layer.plots[0].set_cmd_error = failure
@@ -845,6 +935,103 @@ def test_delete_graph_resolves_exact_name_and_clears_recorded_binding(
         adapter.inspect_graph("Graph1")
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert "recorded binding" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("suffix", "image_format", "origin_type"),
+    [(".png", "png", "png"), (".tif", "tiff", "tif"), (".tiff", "tiff", "tiff")],
+)
+def test_raster_export_uses_graphpage_save_fig_with_exact_short_name(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    suffix: str,
+    image_format: str,
+    origin_type: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = tmp_path / f"force{suffix}"
+
+    adapter.export_graph("Graph1", target, image_format, 640)
+
+    assert origin_api.find_graph_calls == ["Graph1"]
+    assert graph.save_fig_calls == [
+        {
+            "path": str(target),
+            "type": origin_type,
+            "replace": True,
+            "width": 640,
+        }
+    ]
+
+
+def test_raster_export_rejects_empty_save_fig_result(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    graph.save_fig_result = ""
+    origin_api.graphs[graph.name] = graph
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.export_graph("Graph1", tmp_path / "force.png", "png", None)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+
+
+@pytest.mark.parametrize("image_format", ["pdf", "svg"])
+def test_vector_export_uses_fixed_command_and_private_string_variables(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    image_format: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = tmp_path / f"图 表; final.{image_format}"
+
+    adapter.export_graph("Graph1", target, image_format, None)
+
+    assert graph.activate_calls == 1
+    assert graph.lt_execute_calls == [
+        OriginProAdapter._VECTOR_EXPORT_COMMANDS[image_format]
+    ]
+    command = graph.lt_execute_calls[0]
+    assert str(target.parent) not in command
+    assert target.name not in command
+    assert origin_api.lt_set_str_calls == [
+        (OriginProAdapter._EXPORT_PATH_VARIABLE, str(target.parent)),
+        (OriginProAdapter._EXPORT_FILENAME_VARIABLE, target.stem),
+        (OriginProAdapter._EXPORT_FILENAME_VARIABLE, ""),
+        (OriginProAdapter._EXPORT_PATH_VARIABLE, ""),
+    ]
+    assert origin_api.lt_strings[OriginProAdapter._EXPORT_PATH_VARIABLE] == ""
+    assert origin_api.lt_strings[OriginProAdapter._EXPORT_FILENAME_VARIABLE] == ""
+
+
+def test_vector_export_clears_private_variables_after_origin_failure(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    failure = pywintypes.com_error(-1, "export failed", None, None)
+    graph.lt_execute_error = failure
+    origin_api.graphs[graph.name] = graph
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.export_graph("Graph1", tmp_path / "force.pdf", "pdf", None)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is failure
+    assert origin_api.lt_strings[OriginProAdapter._EXPORT_PATH_VARIABLE] == ""
+    assert origin_api.lt_strings[OriginProAdapter._EXPORT_FILENAME_VARIABLE] == ""
 
 
 def test_create_plot_destroys_only_new_graph_and_preserves_primary_error(

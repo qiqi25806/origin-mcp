@@ -128,6 +128,16 @@ class OriginAdapter(Protocol):
 
     def delete_graph(self, graph_name: str) -> None: ...
 
+    def export_graph(
+        self,
+        graph_name: str,
+        path: Path,
+        format: str,
+        width: int | None,
+    ) -> None: ...
+
     def save(self, path: Path) -> None: ...
+
+    def mark_project_save_rolled_back(self, path: Path) -> None: ...
 
     def close(self, discard: bool) -> None: ...

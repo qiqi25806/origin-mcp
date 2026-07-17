@@ -44,6 +44,14 @@ class FakeStyleApplication:
     style: dict[str, object]
 
 
+@dataclass(frozen=True, slots=True)
+class FakeExportCall:
+    graph_name: str
+    path: Path
+    format: str
+    width: int | None
+
+
 class FakeOriginAdapter:
     def __init__(
         self,
@@ -76,6 +84,7 @@ class FakeOriginAdapter:
         self.graph_styles: dict[str, dict[str, object]] = {}
         self.plot_styles: dict[tuple[str, str], dict[str, object]] = {}
         self.style_applications: list[FakeStyleApplication] = []
+        self.export_calls: list[FakeExportCall] = []
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -366,12 +375,54 @@ class FakeOriginAdapter:
             item for item in self.objects if id(item) not in created_identities
         ]
 
+    def export_graph(
+        self,
+        graph_name: str,
+        path: Path,
+        format: str,
+        width: int | None,
+    ) -> None:
+        self._require_alive()
+        with self._operation_lock:
+            self._active_operations += 1
+            self.max_concurrent_operations = max(
+                self.max_concurrent_operations,
+                self._active_operations,
+            )
+        try:
+            if self.operation_delay:
+                time.sleep(self.operation_delay)
+            if graph_name not in self.graph_records:
+                raise OriginMCPError(
+                    ErrorCode.OBJECT_NOT_FOUND,
+                    f"Origin graph not found: {graph_name}",
+                )
+            if format not in {"png", "tiff", "pdf", "svg"}:
+                raise OriginMCPError(
+                    ErrorCode.INVALID_PARAMETER,
+                    f"Unsupported export format: {format}",
+                )
+            normalized = Path(path).resolve(strict=False)
+            self.export_calls.append(
+                FakeExportCall(graph_name, normalized, format, width)
+            )
+            normalized.write_bytes(f"fake Origin {format} export".encode("ascii"))
+        finally:
+            with self._operation_lock:
+                self._active_operations -= 1
+
     def save(self, path: Path) -> None:
         self._require_alive()
         normalized = Path(path).resolve(strict=False)
+        normalized.write_bytes(b"fake Origin project")
         self.project_path = normalized
         self.saved_paths.append(normalized)
         self.dirty = False
+
+    def mark_project_save_rolled_back(self, path: Path) -> None:
+        self._require_alive()
+        self.project_path = Path(path).resolve(strict=False)
+        self.dirty = True
 
     def close(self, discard: bool) -> None:
         self._require_owned_instance()
@@ -398,6 +449,7 @@ class FakeOriginAdapter:
         self.graph_styles.clear()
         self.plot_styles.clear()
         self.style_applications.clear()
+        self.export_calls.clear()
 
     def probe(self) -> bool:
         self._require_alive()

@@ -78,6 +78,20 @@ class OriginProAdapter:
         PlotType.BOX: ("box", 206),
         PlotType.MULTI_CURVE: ("line", 200),
     }
+    _EXPORT_PATH_VARIABLE = "__MCP_EXPORT_PATH"
+    _EXPORT_FILENAME_VARIABLE = "__MCP_EXPORT_FILENAME"
+    _VECTOR_EXPORT_COMMANDS = {
+        "pdf": (
+            "expGraph -sw type:=pdf export:=page "
+            "path:=__MCP_EXPORT_PATH$ filename:=__MCP_EXPORT_FILENAME$ "
+            "overwrite:=replace;"
+        ),
+        "svg": (
+            "expGraph -sw type:=svg export:=page "
+            "path:=__MCP_EXPORT_PATH$ filename:=__MCP_EXPORT_FILENAME$ "
+            "overwrite:=replace;"
+        ),
+    }
 
     def __init__(self) -> None:
         self._owns_instance = False
@@ -577,6 +591,131 @@ class OriginProAdapter:
         self._graph_bindings.pop(graph_name, None)
         self._mark_dirty()
 
+    def export_graph(
+        self,
+        graph_name: str,
+        path: Path,
+        format: str,
+        width: int | None,
+    ) -> None:
+        self._require_responsive()
+        target = Path(path)
+        if not target.is_absolute():
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Origin graph export requires an absolute output path",
+            )
+        suffix = target.suffix.lower()
+        expected_extensions = {
+            "png": {".png"},
+            "tiff": {".tif", ".tiff"},
+            "pdf": {".pdf"},
+            "svg": {".svg"},
+        }
+        if format not in expected_extensions or suffix not in expected_extensions[format]:
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                f"Invalid Origin graph export format or extension: {format} {suffix}",
+            )
+        if width is not None and (
+            isinstance(width, bool) or not isinstance(width, int) or width <= 0
+        ):
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Origin graph export width must be a positive integer",
+            )
+        try:
+            graph = op.find_graph(graph_name)
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to resolve graph {graph_name}: {exc}",
+            ) from exc
+        if graph is None or graph.name != graph_name:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            )
+
+        if format in {"png", "tiff"}:
+            origin_type = suffix[1:]
+            try:
+                written = graph.save_fig(
+                    str(target),
+                    type=origin_type,
+                    replace=True,
+                    width=0 if width is None else width,
+                )
+            except _INSPECTION_EXCEPTIONS as exc:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Origin failed to export graph {graph_name} to {target}: {exc}",
+                ) from exc
+            if not written:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Origin failed to export graph {graph_name} to {target}",
+                )
+            if Path(written).resolve(strict=False) != target.resolve(strict=False):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin exported the graph to an unexpected path: "
+                    f"{written}",
+                )
+            return
+
+        if width is not None:
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                f"Origin {format} export does not accept pixel width",
+            )
+        self._export_vector_graph(graph, graph_name, target, format)
+
+    @classmethod
+    def _export_vector_graph(
+        cls,
+        graph,
+        graph_name: str,
+        target: Path,
+        format: str,
+    ) -> None:
+        primary_error: BaseException | None = None
+        cleanup_error: BaseException | None = None
+        try:
+            if not op.po.LT_set_str(cls._EXPORT_PATH_VARIABLE, str(target.parent)):
+                raise ValueError("Origin rejected the private export path variable")
+            if not op.po.LT_set_str(cls._EXPORT_FILENAME_VARIABLE, target.stem):
+                raise ValueError("Origin rejected the private export filename variable")
+            graph.activate()
+            graph.obj.LT_execute(cls._VECTOR_EXPORT_COMMANDS[format])
+        except _INSPECTION_EXCEPTIONS as exc:
+            primary_error = exc
+        finally:
+            for variable in (
+                cls._EXPORT_FILENAME_VARIABLE,
+                cls._EXPORT_PATH_VARIABLE,
+            ):
+                try:
+                    if not op.po.LT_set_str(variable, ""):
+                        raise ValueError(
+                            f"Origin rejected cleanup of private variable {variable}"
+                        )
+                except _INSPECTION_EXCEPTIONS as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+
+        if primary_error is not None:
+            message = f"Origin failed to export graph {graph_name} to {target}: {primary_error}"
+            if cleanup_error is not None:
+                message += f"; private variable cleanup also failed: {cleanup_error}"
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from primary_error
+        if cleanup_error is not None:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin graph export completed but private variable cleanup failed: "
+                f"{cleanup_error}",
+            ) from cleanup_error
+
     @staticmethod
     def _inspection_integer(value: object, field: str) -> int:
         if isinstance(value, bool):
@@ -615,8 +754,30 @@ class OriginProAdapter:
                 ErrorCode.ORIGIN_ERROR,
                 f"Origin failed to save the project to {path}",
             )
+        try:
+            if not Path(path).is_file() or Path(path).stat().st_size <= 0:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin reported a successful project save but did not create "
+                    f"a non-empty file: {path}",
+                )
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin project save output could not be verified: {path}: {exc}",
+            ) from exc
         self._project_path = Path(path).resolve(strict=False)
         self._dirty = False
+
+    def mark_project_save_rolled_back(self, path: Path) -> None:
+        """Conservatively restore local state after filesystem rollback.
+
+        This deliberately performs no Origin command: the save already
+        succeeded in Origin, but publication of that output failed locally.
+        """
+        self._require_responsive()
+        self._project_path = Path(path).resolve(strict=False)
+        self._dirty = True
 
     def close(self, discard: bool) -> None:
         self._require_owned_instance()
