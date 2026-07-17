@@ -25,11 +25,17 @@ The release does not add Phase 2 Origin features, attach to existing Origin sess
 
 ## 3. Installation Contracts
 
-### 3.1 Preferred Conda path
+### 3.1 Origin installation and license prerequisite
+
+Origin MCP does not include or grant an Origin/OriginPro license. Before configuring the MCP server, the user must install a compatible licensed 64-bit OriginPro release on the same Windows computer, start Origin manually once, complete the applicable OriginLab activation or network-license setup, finish first-run prompts including the User Files Folder, and confirm that Origin opens normally.
+
+No Origin product key, license text, API token, or OriginLab account credential is stored in the MCP configuration. The server uses the locally registered Origin Automation COM interface through `originpro`; it does not install Origin, activate it, inspect or modify license material, bypass license enforcement, or take ownership of an already-open interactive Origin session.
+
+### 3.2 Preferred Conda path
 
 `environment.yml` remains the recommended environment definition. Repository automation uses the fixed Conda executable `E:\Anaconda\Scripts\conda.exe` and the `origin-mcp` environment as required by the repository operating instructions.
 
-### 3.2 Pip fallback
+### 3.3 Pip fallback
 
 Users without Conda can use a 64-bit Python 3.11 installation on Windows, create a local `.venv`, install the declared requirements, and install the current checkout. The runtime requirement file exposes the same direct dependencies as `pyproject.toml`:
 
@@ -43,9 +49,9 @@ The development requirement file includes the runtime requirements plus pytest, 
 
 ## 4. Community Files and Documentation
 
-The root MIT license uses 2026 and the authenticated GitHub account name as the copyright holder. The paired contribution guides document the supported environment, setup choices, branch and commit expectations, test tiers, local real-Origin verification, and the rule that user-facing documentation is maintained in English/Chinese pairs.
+The root MIT license uses 2026 and the authenticated GitHub account name as the copyright holder. The paired contribution guides document the supported environment, Origin installation/license/first-run prerequisites, setup choices, branch and commit expectations, test tiers, local real-Origin verification, and the rule that user-facing documentation is maintained in English/Chinese pairs.
 
-Both README files receive equivalent badges and links to the matching contribution and installation guides. English and Chinese user-facing changes remain paired in the same commit.
+Both README files receive equivalent badges and links to the matching contribution and installation guides. The paired README and installation guides explicitly distinguish the MIT-licensed bridge from the separately installed and licensed Origin product, and provide a preflight checklist. English and Chinese user-facing changes remain paired in the same commit.
 
 ## 5. Continuous Integration
 
@@ -64,6 +70,8 @@ Before publication, the release candidate must pass:
 5. the opt-in real-Origin integration suite on the local licensed workstation.
 
 Any failing check blocks publication. Fixes are limited to installation, packaging, documentation, CI, or failures directly preventing the existing Phase 1 contract from being released. New or changed behavior uses test-first development.
+
+When Origin cannot start or its Automation interface is unavailable, the public MCP boundary returns a standard failure envelope using `SESSION_UNAVAILABLE` when no usable owned session can be established or `ORIGIN_ERROR` when Origin reports an automation failure. The message directs the user to verify installation, activation or network-license availability, first-run initialization, and compatible bitness. The service must not read, expose, change, emulate, or bypass Origin licensing state. Unit and MCP tests cover the stable error envelope; real license acquisition remains an Origin-controlled local preflight and integration concern.
 
 The dependency-contract test compares the direct runtime requirements in `pyproject.toml`, `requirements.txt`, and `environment.yml` while allowing each format's syntax and the Conda file's test-only dependencies.
 
