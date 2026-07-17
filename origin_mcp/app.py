@@ -186,15 +186,14 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         except OriginMCPError as exc:
             return exc.to_envelope()
 
-    @app.tool(name="origin_smooth_plot")
-    async def origin_smooth_plot(
+    async def run_origin_smooth_plot(
         plot_id: StrictSmoothStringToolValue,
         method: SmoothMethodToolValue,
         window: OptionalStrictSmoothIntegerToolValue = None,
         polynomial_order: OptionalStrictSmoothIntegerToolValue = None,
         fraction: OptionalStrictSmoothNumberToolValue = None,
+        raw_extra: dict[str, object] | None = None,
     ) -> dict[str, Any]:
-        """Add an Origin-native smoothing result to an existing plot layer."""
         try:
             result = await analysis_service.smooth(
                 smooth_request_from_tool(
@@ -203,6 +202,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
                     window=window,
                     polynomial_order=polynomial_order,
                     fraction=fraction,
+                    extra=raw_extra,
                 )
             )
             return ToolEnvelope.success(
@@ -212,6 +212,23 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
             ).model_dump(mode="json")
         except OriginMCPError as exc:
             return exc.to_envelope()
+
+    @app.tool(name="origin_smooth_plot")
+    async def origin_smooth_plot(
+        plot_id: StrictSmoothStringToolValue,
+        method: SmoothMethodToolValue,
+        window: OptionalStrictSmoothIntegerToolValue = None,
+        polynomial_order: OptionalStrictSmoothIntegerToolValue = None,
+        fraction: OptionalStrictSmoothNumberToolValue = None,
+    ) -> dict[str, Any]:
+        """Add an Origin-native smoothing result to an existing plot layer."""
+        return await run_origin_smooth_plot(
+            plot_id,
+            method,
+            window,
+            polynomial_order,
+            fraction,
+        )
 
     @app.tool(name="origin_edit_graph")
     async def origin_edit_graph(
@@ -294,7 +311,6 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     for tool_name in (
         "origin_export_graph",
         "origin_save_project",
-        "origin_smooth_plot",
     ):
         tool = app._tool_manager.get_tool(tool_name)
         if tool is None:
@@ -304,5 +320,51 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         tool.parameters = tool.fn_metadata.arg_model.model_json_schema(
             by_alias=True
         )
+
+    # Preserve raw unknown keys until the domain boundary can return a standard
+    # INVALID_PARAMETER envelope. The advertised schema remains closed.
+    smooth_tool = app._tool_manager.get_tool("origin_smooth_plot")
+    if smooth_tool is None:
+        raise RuntimeError("Registered MCP tool is unavailable: origin_smooth_plot")
+    known_smooth_fields = {
+        "plot_id",
+        "method",
+        "window",
+        "polynomial_order",
+        "fraction",
+    }
+
+    async def origin_smooth_plot_raw_boundary(**arguments: object) -> dict[str, Any]:
+        raw = dict(arguments)
+        return await run_origin_smooth_plot(
+            plot_id=raw.pop("plot_id"),
+            method=raw.pop("method"),
+            window=raw.pop("window", None),
+            polynomial_order=raw.pop("polynomial_order", None),
+            fraction=raw.pop("fraction", None),
+            raw_extra={
+                key: value for key, value in raw.items() if key not in known_smooth_fields
+            },
+        )
+
+    smooth_tool.fn = origin_smooth_plot_raw_boundary
+    smooth_base_model = smooth_tool.fn_metadata.arg_model
+
+    class SmoothRawArgumentModel(smooth_base_model):
+        model_config = {
+            **smooth_base_model.model_config,
+            "extra": "allow",
+        }
+
+        def model_dump_one_level(self) -> dict[str, Any]:
+            values = super().model_dump_one_level()
+            values.update(self.__pydantic_extra__ or {})
+            return values
+
+    SmoothRawArgumentModel.model_rebuild(force=True)
+    smooth_tool.fn_metadata.arg_model = SmoothRawArgumentModel
+    smooth_schema = smooth_tool.fn_metadata.arg_model.model_json_schema(by_alias=True)
+    smooth_schema["additionalProperties"] = False
+    smooth_tool.parameters = smooth_schema
 
     return app

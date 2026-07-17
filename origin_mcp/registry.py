@@ -57,6 +57,20 @@ class ObjectRegistry:
             )
         return info
 
+    def unregister(
+        self,
+        object_id: str,
+        expected_type: ObjectType | None = None,
+    ) -> None:
+        self.get(object_id, expected_type)
+        if any(info.parent_id == object_id for info in self._objects.values()):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Cannot unregister Origin object with registered children: {object_id}",
+            )
+        del self._objects[object_id]
+        self._plot_bindings.pop(object_id, None)
+
     def invalidate_session(self, session_id: str) -> None:
         stale_ids = [
             object_id
@@ -76,6 +90,10 @@ class ObjectRegistry:
                 f"Origin object not found: {binding.sheet_id}",
             )
         self._plot_bindings[binding.plot_id] = binding.model_copy(deep=True)
+
+    def unbind_plot(self, plot_id: str) -> None:
+        self.get(plot_id, ObjectType.PLOT)
+        self._plot_bindings.pop(plot_id, None)
 
     def plot_binding(self, plot_id: str) -> PlotBinding:
         self.get(plot_id, ObjectType.PLOT)

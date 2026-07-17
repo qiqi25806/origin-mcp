@@ -270,6 +270,7 @@ class FakeGraphLayer:
         }
         self.int_properties: dict[str, int] = {}
         self.float_properties: dict[str, float] = {}
+        self.plot_factory = lambda name: FakePlot(name)
         self.labels = {
             "xb": FakeLabel("X"),
             "yl": FakeLabel("Y"),
@@ -282,7 +283,7 @@ class FakeGraphLayer:
         )
         if self.add_plot_error is not None:
             raise self.add_plot_error
-        plot = FakePlot(f"Plot{len(self.add_plot_calls)}")
+        plot = self.plot_factory(f"Plot{len(self.add_plot_calls)}")
         self.plots.append(plot)
         return plot
 
@@ -1324,6 +1325,70 @@ def test_cleanup_smoothing_removes_exact_created_plot_and_column(
 
     assert worksheet.labels == before_labels
     assert graph.layer.plots == [source_plot]
+
+
+@pytest.mark.parametrize("failure_point", ["result_plot_name", "binding", "dirty"])
+def test_smooth_plot_post_creation_defects_rollback_exact_outputs(
+    origin_api: FakeOriginProAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    adapter, worksheet, graph = _smoothing_source(origin_api)
+    before_labels = list(worksheet.labels)
+    before_plots = list(graph.layer.plots)
+    primary = RuntimeError(f"{failure_point} defect")
+    recorded = adapter._graph_bindings["Graph1"]
+    if failure_point == "dirty":
+        adapter._dirty = False
+    before_dirty = adapter._dirty
+
+    if failure_point == "result_plot_name":
+        class NameDefectPlot(FakePlot):
+            @property
+            def name(self) -> str:
+                raise primary
+
+            @name.setter
+            def name(self, value: str) -> None:
+                self._ignored_name = value
+
+        graph.layer.plot_factory = lambda name: NameDefectPlot(name)
+    elif failure_point == "binding":
+        class AppendDefectList(list):
+            def append(self, item: object) -> None:
+                raise primary
+
+        object.__setattr__(recorded, "plots", AppendDefectList(recorded.plots))
+    else:
+        def dirty_defect() -> None:
+            adapter._dirty = True
+            raise primary
+
+        monkeypatch.setattr(adapter, "_mark_dirty", dirty_defect)
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.smooth_plot(
+            book_name="Book1",
+            sheet_name="SourceSheet",
+            graph_name="Graph1",
+            layer_name="Layer1",
+            source_plot_name="Plot1",
+            x="Time",
+            y="Force; delete -a",
+            method=SmoothMethod.MOVING_AVERAGE,
+            window=3,
+            polynomial_order=None,
+            fraction=None,
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+    assert str(primary) in caught.value.message
+    assert worksheet.labels == before_labels
+    assert graph.layer.plots == before_plots
+    assert [item.plot_name for item in recorded.plots] == ["Plot1"]
+    assert adapter._dirty is before_dirty
+    assert all(value == 0 for value in origin_api.lt_vars.values())
 
 
 def test_create_plot_missing_exact_source_sheet_is_stable_object_error(

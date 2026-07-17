@@ -327,6 +327,33 @@ async def test_smooth_plot_tool_strictly_rejects_raw_scalar_coercion(
 
 
 @pytest.mark.asyncio
+async def test_smooth_plot_unknown_field_returns_standard_failure_envelope(
+    settings: Settings,
+) -> None:
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        assert tools["origin_smooth_plot"].inputSchema["additionalProperties"] is False
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool(
+            "origin_smooth_plot",
+            {
+                "plot_id": "plot-001",
+                "method": "moving_average",
+                "window": 3,
+                "unexpected": "reject me",
+            },
+        )
+
+    assert result.isError is False
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
+
+
+@pytest.mark.asyncio
 async def test_create_plot_tool_returns_stable_domain_failure(
     settings: Settings,
     tmp_path: Path,

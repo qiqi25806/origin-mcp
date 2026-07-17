@@ -108,3 +108,66 @@ def test_plot_binding_rejects_a_source_sheet_from_another_session() -> None:
         )
 
     assert caught.value.code is ErrorCode.OBJECT_NOT_FOUND
+
+
+def test_unbind_and_unregister_remove_only_exact_task_objects() -> None:
+    registry = ObjectRegistry()
+    book = registry.register("session-001", ObjectType.BOOK, "Book1")
+    sheet = registry.register(
+        "session-001", ObjectType.SHEET, "Sheet1", parent_id=book.object_id
+    )
+    graph = registry.register("session-001", ObjectType.GRAPH, "Graph1")
+    layer = registry.register(
+        "session-001", ObjectType.LAYER, "Layer1", parent_id=graph.object_id
+    )
+    source_plot = registry.register(
+        "session-001", ObjectType.PLOT, "Plot1", parent_id=layer.object_id
+    )
+    result_column = registry.register(
+        "session-001", ObjectType.COLUMN, "Smooth1", parent_id=sheet.object_id
+    )
+    result_plot = registry.register(
+        "session-001", ObjectType.PLOT, "SmoothPlot1", parent_id=layer.object_id
+    )
+    registry.bind_plot(
+        PlotBinding(
+            plot_id=source_plot.object_id,
+            sheet_id=sheet.object_id,
+            x="X",
+            y="Y",
+        )
+    )
+    registry.bind_plot(
+        PlotBinding(
+            plot_id=result_plot.object_id,
+            sheet_id=sheet.object_id,
+            x="X",
+            y="Smooth1",
+        )
+    )
+
+    registry.unbind_plot(result_plot.object_id)
+    registry.unregister(result_plot.object_id, ObjectType.PLOT)
+    registry.unregister(result_column.object_id, ObjectType.COLUMN)
+
+    with pytest.raises(OriginMCPError):
+        registry.get(result_plot.object_id)
+    with pytest.raises(OriginMCPError):
+        registry.get(result_column.object_id)
+    assert registry.plot_binding(source_plot.object_id).y == "Y"
+    assert registry.get(sheet.object_id) == sheet
+    assert registry.get(layer.object_id) == layer
+
+
+def test_unregister_rejects_parent_with_registered_children() -> None:
+    registry = ObjectRegistry()
+    graph = registry.register("session-001", ObjectType.GRAPH, "Graph1")
+    registry.register(
+        "session-001", ObjectType.LAYER, "Layer1", parent_id=graph.object_id
+    )
+
+    with pytest.raises(OriginMCPError) as caught:
+        registry.unregister(graph.object_id, ObjectType.GRAPH)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert registry.get(graph.object_id) == graph

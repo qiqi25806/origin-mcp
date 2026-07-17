@@ -41,6 +41,7 @@ def smooth_request_from_tool(
     window: object,
     polynomial_order: object,
     fraction: object,
+    extra: dict[str, object] | None = None,
 ) -> SmoothRequest:
     try:
         return SmoothRequest(
@@ -49,6 +50,7 @@ def smooth_request_from_tool(
             window=window,
             polynomial_order=polynomial_order,
             fraction=fraction,
+            **({} if extra is None else extra),
         )
     except ValidationError as exc:
         details = "; ".join(
@@ -126,44 +128,78 @@ class AnalysisService:
                     ) from cleanup_exc
                 raise OriginMCPError(ErrorCode.ORIGIN_ERROR, problem)
 
-            column = self._manager.registry.register(
-                session_id,
-                ObjectType.COLUMN,
-                created.result_column_name,
-                parent_id=sheet.object_id,
-            )
-            smoothed_plot = self._manager.registry.register(
-                session_id,
-                ObjectType.PLOT,
-                created.result_plot_name,
-                parent_id=layer.object_id,
-            )
-            self._manager.registry.bind_plot(
-                PlotBinding(
-                    plot_id=smoothed_plot.object_id,
-                    sheet_id=sheet.object_id,
-                    x=binding.x,
-                    y=created.result_column_name,
-                )
-            )
-            report = (
-                None
-                if created.report_name is None
-                else self._manager.registry.register(
+            registered: list[tuple[str, ObjectType]] = []
+            binding_created = False
+            try:
+                column = self._manager.registry.register(
                     session_id,
-                    ObjectType.REPORT,
-                    created.report_name,
+                    ObjectType.COLUMN,
+                    created.result_column_name,
+                    parent_id=sheet.object_id,
                 )
-            )
-            return SmoothResult(
-                source_plot_id=plot.object_id,
-                result_column_id=column.object_id,
-                result_plot_id=smoothed_plot.object_id,
-                method=request.method,
-                report_id=None if report is None else report.object_id,
-                warnings=list(created.warnings),
-                origin_messages=list(created.origin_messages),
-            )
+                registered.append((column.object_id, ObjectType.COLUMN))
+                smoothed_plot = self._manager.registry.register(
+                    session_id,
+                    ObjectType.PLOT,
+                    created.result_plot_name,
+                    parent_id=layer.object_id,
+                )
+                registered.append((smoothed_plot.object_id, ObjectType.PLOT))
+                self._manager.registry.bind_plot(
+                    PlotBinding(
+                        plot_id=smoothed_plot.object_id,
+                        sheet_id=sheet.object_id,
+                        x=binding.x,
+                        y=created.result_column_name,
+                    )
+                )
+                binding_created = True
+                report = (
+                    None
+                    if created.report_name is None
+                    else self._manager.registry.register(
+                        session_id,
+                        ObjectType.REPORT,
+                        created.report_name,
+                    )
+                )
+                if report is not None:
+                    registered.append((report.object_id, ObjectType.REPORT))
+                return SmoothResult(
+                    source_plot_id=plot.object_id,
+                    result_column_id=column.object_id,
+                    result_plot_id=smoothed_plot.object_id,
+                    method=request.method,
+                    report_id=None if report is None else report.object_id,
+                    warnings=list(created.warnings),
+                    origin_messages=list(created.origin_messages),
+                )
+            except Exception as exc:
+                cleanup_errors: list[str] = []
+                if binding_created:
+                    try:
+                        self._manager.registry.unbind_plot(smoothed_plot.object_id)
+                    except Exception as cleanup_exc:
+                        cleanup_errors.append(str(cleanup_exc))
+                for object_id, object_type in reversed(registered):
+                    try:
+                        self._manager.registry.unregister(object_id, object_type)
+                    except Exception as cleanup_exc:
+                        cleanup_errors.append(str(cleanup_exc))
+                try:
+                    self._manager.adapter.cleanup_smoothing(created)
+                except Exception as cleanup_exc:
+                    cleanup_errors.append(str(cleanup_exc))
+
+                if isinstance(exc, OriginMCPError):
+                    code = exc.code
+                    message = exc.message
+                else:
+                    code = ErrorCode.ORIGIN_ERROR
+                    message = f"Origin smoothing transaction failed: {exc}"
+                if cleanup_errors:
+                    message += "; cleanup also failed: " + "; ".join(cleanup_errors)
+                raise OriginMCPError(code, message) from exc
 
         return await self._manager.run_for_session(smooth_for_session)
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from origin_mcp.adapters.base import AdapterSmoothResult
+from origin_mcp.adapters.base import AdapterObject, AdapterSmoothResult
 from origin_mcp.adapters.fake import FakeOriginAdapter
 from origin_mcp.errors import ErrorCode, OriginMCPError
 from origin_mcp.models import SmoothMethod, SmoothRequest
@@ -18,6 +18,7 @@ from origin_mcp.models import ObjectType, PlotType
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 from origin_mcp.services.analysis import AnalysisService
+from origin_mcp.services import analysis as analysis_module
 from origin_mcp.services.data import DataService, ImportRequest
 from origin_mcp.services.plotting import CreatePlotRequest, PlottingService
 from origin_mcp.sessions import SessionManager
@@ -440,3 +441,158 @@ async def test_smoothing_adapter_calls_are_serialized_for_the_active_session(
     )
 
     assert adapter.max_active_smoothing == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_point",
+    ["second_registration", "binding", "report_registration", "result_construction"],
+)
+async def test_post_adapter_failure_rolls_back_registry_binding_and_origin_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    adapter = FakeOriginAdapter(
+        smoothing_report=failure_point == "report_registration"
+    )
+    service, manager, _, _, plot_id = await _started_analysis(tmp_path, adapter)
+    original_binding = manager.registry.plot_binding(plot_id)
+    primary = RuntimeError(f"{failure_point} defect")
+
+    if failure_point in {"second_registration", "report_registration"}:
+        original_register = manager.registry.register
+        task_registration_count = 0
+
+        def failing_register(*args: object, **kwargs: object):
+            nonlocal task_registration_count
+            task_registration_count += 1
+            object_type = kwargs.get("object_type")
+            if object_type is None and len(args) > 1:
+                object_type = args[1]
+            if (
+                failure_point == "second_registration"
+                and task_registration_count == 2
+            ) or (
+                failure_point == "report_registration"
+                and object_type is ObjectType.REPORT
+            ):
+                raise primary
+            return original_register(*args, **kwargs)
+
+        monkeypatch.setattr(manager.registry, "register", failing_register)
+    elif failure_point == "binding":
+        monkeypatch.setattr(
+            manager.registry,
+            "bind_plot",
+            lambda binding: (_ for _ in ()).throw(primary),
+        )
+    else:
+        monkeypatch.setattr(
+            analysis_module,
+            "SmoothResult",
+            lambda **kwargs: (_ for _ in ()).throw(primary),
+        )
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.smooth(
+            SmoothRequest(
+                plot_id=plot_id,
+                method=SmoothMethod.MOVING_AVERAGE,
+                window=3,
+            )
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+    assert str(primary) in caught.value.message
+    assert adapter.smoothing_artifacts == []
+    assert adapter.graph_records["Graph1"].plot_names == ["Plot1"]
+    assert await manager.list_objects(ObjectType.COLUMN) == []
+    assert await manager.list_objects(ObjectType.REPORT) == []
+    assert [item.object_id for item in await manager.list_objects(ObjectType.PLOT)] == [
+        plot_id
+    ]
+    assert manager.registry.plot_binding(plot_id) == original_binding
+
+
+@pytest.mark.asyncio
+async def test_transaction_keeps_primary_failure_when_adapter_cleanup_also_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, manager, adapter, _, plot_id = await _started_analysis(tmp_path)
+    primary = RuntimeError("binding defect")
+    cleanup = RuntimeError("cleanup defect")
+    original_cleanup = adapter.cleanup_smoothing
+
+    monkeypatch.setattr(
+        manager.registry,
+        "bind_plot",
+        lambda binding: (_ for _ in ()).throw(primary),
+    )
+
+    def failing_cleanup(result: AdapterSmoothResult) -> None:
+        original_cleanup(result)
+        raise cleanup
+
+    monkeypatch.setattr(adapter, "cleanup_smoothing", failing_cleanup)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.smooth(
+            SmoothRequest(
+                plot_id=plot_id,
+                method=SmoothMethod.MOVING_AVERAGE,
+                window=3,
+            )
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+    assert "binding defect" in caught.value.message
+    assert "cleanup also failed: cleanup defect" in caught.value.message
+    assert adapter.smoothing_artifacts == []
+    assert await manager.list_objects(ObjectType.COLUMN) == []
+
+
+@pytest.mark.asyncio
+async def test_fake_collision_uses_unique_column_and_failure_preserves_existing_objects(
+    tmp_path: Path,
+) -> None:
+    class IncompleteCollisionAdapter(FakeOriginAdapter):
+        def smooth_plot(self, *args: object, **kwargs: object) -> AdapterSmoothResult:
+            complete = super().smooth_plot(*args, **kwargs)
+            assert complete.result_column_name == "Smooth2"
+            assert complete.result_plot_name == "SmoothPlot2"
+            return replace(complete, result_plot_name="")
+
+    adapter = IncompleteCollisionAdapter()
+    service, _, _, _, plot_id = await _started_analysis(tmp_path, adapter)
+    existing_values = [9.0, 8.0, 7.0]
+    adapter.sheet_columns_by_identity[("Book1", "force")].append("Smooth1")
+    adapter.sheet_columns_by_name["force"].append("Smooth1")
+    adapter.sheet_frames_by_identity[("Book1", "force")]["Smooth1"] = existing_values
+    adapter.sheet_frames_by_name["force"]["Smooth1"] = existing_values
+    unrelated = AdapterObject(ObjectType.PLOT, "SmoothPlot1", "Layer1")
+    adapter.objects.append(unrelated)
+    adapter.plot_styles[("Graph1", "SmoothPlot1")] = {"line_color": "red"}
+    before_frame = adapter.sheet_frames_by_identity[("Book1", "force")].copy()
+    before_columns = list(adapter.sheet_columns_by_identity[("Book1", "force")])
+
+    with pytest.raises(OriginMCPError):
+        await service.smooth(
+            SmoothRequest(
+                plot_id=plot_id,
+                method=SmoothMethod.MOVING_AVERAGE,
+                window=3,
+            )
+        )
+
+    assert adapter.smoothing_artifacts == []
+    assert adapter.sheet_columns_by_identity[("Book1", "force")] == before_columns
+    assert adapter.sheet_frames_by_identity[("Book1", "force")].equals(before_frame)
+    assert any(item is unrelated for item in adapter.objects)
+    assert adapter.plot_styles[("Graph1", "SmoothPlot1")] == {
+        "line_color": "red"
+    }
+    assert adapter.graph_records["Graph1"].plot_names == ["Plot1"]

@@ -684,6 +684,7 @@ class OriginProAdapter:
 
         destination_name = self._unique_smoothing_column(labels)
         destination_index = len(labels)
+        dirty_before = self._dirty
         result_plot = None
         primary_error: BaseException | None = None
         cleanup_error: BaseException | None = None
@@ -751,25 +752,48 @@ class OriginProAdapter:
                 message += f"; output cleanup also failed: {object_cleanup}"
             raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from cleanup_error
 
-        result = AdapterSmoothResult(
-            book_name=book_name,
-            sheet_name=sheet_name,
-            graph_name=graph_name,
-            layer_name=layer_name,
-            result_column_name=destination_name,
-            result_plot_name=result_plot.name,
-        )
-        recorded.plots.append(
-            _PlotBinding(
+        created_binding = None
+        try:
+            result_plot_name = result_plot.name
+            if type(result_plot_name) is not str or not result_plot_name:
+                raise ValueError("Origin returned an invalid smoothing plot identity")
+            result = AdapterSmoothResult(
+                book_name=book_name,
+                sheet_name=sheet_name,
+                graph_name=graph_name,
+                layer_name=layer_name,
+                result_column_name=destination_name,
+                result_plot_name=result_plot_name,
+            )
+            created_binding = _PlotBinding(
                 plot_name=result.result_plot_name,
                 book_name=book_name,
                 sheet_name=sheet_name,
                 x=x,
                 y=destination_name,
             )
-        )
-        self._mark_dirty()
-        return result
+            recorded.plots.append(created_binding)
+            self._mark_dirty()
+            return result
+        except Exception as exc:
+            cleanup_errors: list[str] = []
+            if created_binding is not None:
+                try:
+                    recorded.plots[:] = [
+                        item for item in recorded.plots if item is not created_binding
+                    ]
+                except Exception as cleanup_exc:
+                    cleanup_errors.append(str(cleanup_exc))
+            object_cleanup = self._cleanup_smoothing_objects(
+                worksheet, layer, result_plot, destination_index
+            )
+            if object_cleanup is not None:
+                cleanup_errors.append(str(object_cleanup))
+            self._dirty = dirty_before
+            message = f"Origin smoothing post-creation verification failed: {exc}"
+            if cleanup_errors:
+                message += "; cleanup also failed: " + "; ".join(cleanup_errors)
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from exc
 
     def cleanup_smoothing(self, result: AdapterSmoothResult) -> None:
         self._require_responsive()

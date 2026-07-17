@@ -431,10 +431,31 @@ class FakeOriginAdapter:
                 "Origin smoothing source does not match its registered binding",
             )
 
-        sequence = len(self.smoothing_calls) + 1
-        result_column_name = f"Smooth{sequence}"
-        result_plot_name = f"SmoothPlot{sequence}"
-        report_name = f"SmoothReport{sequence}" if self.smoothing_report else None
+        result_column_name = self._unique_numbered_name(
+            "Smooth",
+            set(self.sheet_columns_by_identity[(book_name, sheet_name)]),
+        )
+        result_plot_name = self._unique_numbered_name(
+            "SmoothPlot",
+            {
+                item.origin_name
+                for item in self.objects
+                if item.object_type is ObjectType.PLOT
+            }
+            | set(graph.plot_names),
+        )
+        report_name = (
+            self._unique_numbered_name(
+                "SmoothReport",
+                {
+                    item.origin_name
+                    for item in self.objects
+                    if item.object_type is ObjectType.REPORT
+                },
+            )
+            if self.smoothing_report
+            else None
+        )
         call = FakeSmoothCall(
             book_name,
             sheet_name,
@@ -683,3 +704,10 @@ class FakeOriginAdapter:
         end = max(finite)
         increment = (end - start) / 2 if end != start else 1.0
         return float(start), float(end), float(increment)
+
+    @staticmethod
+    def _unique_numbered_name(prefix: str, existing: set[str]) -> str:
+        sequence = 1
+        while f"{prefix}{sequence}" in existing:
+            sequence += 1
+        return f"{prefix}{sequence}"
