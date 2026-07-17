@@ -6,9 +6,11 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from pydantic import ValidationError
 
+import origin_mcp.services.templates as template_service_module
 from origin_mcp.adapters.fake import FakeOriginAdapter
 from origin_mcp.adapters.base import AdapterTemplateSaveResult
 from origin_mcp.errors import ErrorCode, OriginMCPError
@@ -596,3 +598,389 @@ async def test_unexpected_transient_cleanup_failure_preserves_primary_and_leaves
     assert caught.value.message.startswith("fake template save failed after writing")
     assert "cleanup injection" in caught.value.message
     assert list((tmp_path / "templates").iterdir()) == []
+
+
+@pytest.mark.parametrize("overwrite", [0, 1, "true", "false"])
+def test_overwrite_accepts_only_an_actual_boolean(overwrite: object) -> None:
+    with pytest.raises(ValidationError):
+        SaveTemplateRequest(
+            graph_id="graph-001",
+            name="force",
+            x_roles=["time"],
+            y_roles=["force"],
+            overwrite=overwrite,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overwrite", [False, True])
+async def test_case_variant_save_never_overwrites_canonical_pair(
+    tmp_path: Path,
+    overwrite: bool,
+) -> None:
+    service, _, adapter, _, plotted = await _context(tmp_path)
+    canonical = await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id,
+            name="force",
+            x_roles=["time"],
+            y_roles=["force", "aux"],
+        )
+    )
+    old_otpu = canonical.otpu_path.read_bytes()
+    old_json = canonical.metadata_path.read_bytes()
+    sibling = tmp_path / "templates" / "FORCE.notes"
+    sibling.write_bytes(b"sibling")
+    calls = len(adapter.template_save_calls)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.save_template(
+            SaveTemplateRequest(
+                graph_id=plotted.graph_id,
+                name="Force",
+                x_roles=["time"],
+                y_roles=["force", "aux"],
+                overwrite=overwrite,
+            )
+        )
+
+    assert caught.value.code is ErrorCode.FILE_EXISTS
+    assert len(adapter.template_save_calls) == calls
+    assert canonical.otpu_path.read_bytes() == old_otpu
+    assert canonical.metadata_path.read_bytes() == old_json
+    assert sibling.read_bytes() == b"sibling"
+    assert "Force.otpu" not in {
+        path.name for path in (tmp_path / "templates").iterdir()
+    }
+
+
+@pytest.mark.asyncio
+async def test_casefold_duplicate_pairs_are_ambiguous_for_list_load_and_create(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, manager, adapter, imported, plotted = await _context(tmp_path)
+    await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id,
+            name="force",
+            x_roles=["time"],
+            y_roles=["force", "aux"],
+        )
+    )
+    directory = tmp_path / "templates"
+    sibling = directory / "fOrCe.notes"
+    sibling.write_bytes(b"keep")
+    real_iterdir = Path.iterdir
+    duplicate_entries = [
+        directory / "force.otpu",
+        directory / "force.template.json",
+        directory / "Force.otpu",
+        directory / "Force.template.json",
+        sibling,
+    ]
+    def casefold_duplicate_iterdir(path: Path):
+        if path == directory:
+            return iter(duplicate_entries)
+        return real_iterdir(path)
+    monkeypatch.setattr(
+        Path,
+        "iterdir",
+        casefold_duplicate_iterdir,
+    )
+
+    listed = await service.list_templates()
+    assert listed.templates == []
+    assert any("case-insensitive" in warning for warning in listed.warnings)
+    before_ids = {item.object_id for item in await manager.list_objects()}
+    before_calls = len(adapter.template_create_calls)
+    for name in ("force", "Force", "FORCE"):
+        with pytest.raises(OriginMCPError) as caught:
+            await service.create_from_template(
+                CreateFromTemplateRequest(
+                    template_name=name,
+                    sheet_id=imported.sheet_id,
+                    bindings={"time": "Time", "force": "Force", "aux": "Aux"},
+                )
+            )
+        assert caught.value.code is ErrorCode.TEMPLATE_INCOMPATIBLE
+    assert {item.object_id for item in await manager.list_objects()} == before_ids
+    assert len(adapter.template_create_calls) == before_calls
+    assert sibling.read_bytes() == b"keep"
+
+
+def test_fake_graph_names_are_collision_safe_across_deletion_holes(
+    tmp_path: Path,
+) -> None:
+    adapter = FakeOriginAdapter()
+    adapter.start(False)
+    imported = adapter.import_table(
+        pd.DataFrame({"Time": [0, 1], "Force": [1, 2]}),
+        "book",
+        "force",
+    )
+    first = adapter.create_plot(
+        imported.sheet_name, PlotType.LINE, "Time", ["Force"], None,
+        book_name=imported.book_name,
+    )
+    second = adapter.create_plot(
+        imported.sheet_name, PlotType.LINE, "Time", ["Force"], None,
+        book_name=imported.book_name,
+    )
+    assert (second.graph_name, second.layer_name, second.plot_names) == (
+        "Graph2", "Layer2", ["Plot2"]
+    )
+    second_record = adapter.graph_records["Graph2"]
+    template = tmp_path / "safe.otpu"
+    template.write_bytes(b"OTPU\x00safe")
+    adapter.delete_graph(first.graph_name)
+
+    replacement = adapter.create_graph_from_template(
+        template.resolve(), imported.book_name, imported.sheet_name,
+        "Time", ["Force"],
+    )
+    assert replacement.graph_name != "Graph2"
+    assert adapter.graph_records["Graph2"] == second_record
+    adapter.delete_graph(replacement.graph_name)
+    adapter.template_failure = "create_after_graph"
+    with pytest.raises(OriginMCPError):
+        adapter.create_graph_from_template(
+            template.resolve(), imported.book_name, imported.sheet_name,
+            "Time", ["Force"],
+        )
+    assert adapter.graph_records == {"Graph2": second_record}
+    assert any(
+        item.object_type is ObjectType.LAYER and item.origin_name == "Layer2"
+        for item in adapter.objects
+    )
+    assert any(
+        item.object_type is ObjectType.PLOT and item.origin_name == "Plot2"
+        for item in adapter.objects
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["register", "bind"])
+async def test_post_mutation_registry_failure_rolls_back_snapshot_diff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    service, manager, adapter, imported, plotted = await _context(tmp_path)
+    await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id,
+            name="force",
+            x_roles=["time"],
+            y_roles=["force", "aux"],
+        )
+    )
+    before_objects = {item.object_id for item in await manager.list_objects()}
+    before_graphs = set(adapter.graph_records)
+    before_bindings = {
+        item.object_id: manager.registry.plot_binding(item.object_id).model_dump()
+        for item in await manager.list_objects(ObjectType.PLOT)
+    }
+    if mutation == "register":
+        real_register = manager.registry.register
+        def mutate_then_raise(*args, **kwargs):
+            result = real_register(*args, **kwargs)
+            if args[1] is ObjectType.GRAPH:
+                raise OriginMCPError(ErrorCode.ORIGIN_ERROR, "post-register injection")
+            return result
+        monkeypatch.setattr(manager.registry, "register", mutate_then_raise)
+    else:
+        real_bind = manager.registry.bind_plot
+        injected = False
+        def mutate_then_raise(binding):
+            nonlocal injected
+            real_bind(binding)
+            if not injected:
+                injected = True
+                raise OriginMCPError(ErrorCode.ORIGIN_ERROR, "post-bind injection")
+        monkeypatch.setattr(manager.registry, "bind_plot", mutate_then_raise)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.create_from_template(
+            CreateFromTemplateRequest(
+                template_name="force",
+                sheet_id=imported.sheet_id,
+                bindings={"time": "Time", "force": "Force", "aux": "Aux"},
+            )
+        )
+
+    assert caught.value.message.startswith(f"post-{mutation} injection")
+    assert {item.object_id for item in await manager.list_objects()} == before_objects
+    assert set(adapter.graph_records) == before_graphs
+    assert {
+        plot_id: manager.registry.plot_binding(plot_id).model_dump()
+        for plot_id in before_bindings
+    } == before_bindings
+
+
+@pytest.mark.asyncio
+async def test_result_construction_failure_rolls_back_all_task_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, manager, adapter, imported, plotted = await _context(tmp_path)
+    await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id, name="force", x_roles=["time"],
+            y_roles=["force", "aux"]
+        )
+    )
+    before_ids = {item.object_id for item in await manager.list_objects()}
+    before_graphs = set(adapter.graph_records)
+    def fail_result(**kwargs):
+        raise RuntimeError("result construction injection")
+    monkeypatch.setattr(template_service_module, "CreateFromTemplateResult", fail_result)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.create_from_template(
+            CreateFromTemplateRequest(
+                template_name="force", sheet_id=imported.sheet_id,
+                bindings={"time": "Time", "force": "Force", "aux": "Aux"}
+            )
+        )
+
+    assert caught.value.message.startswith("result construction injection")
+    assert {item.object_id for item in await manager.list_objects()} == before_ids
+    assert set(adapter.graph_records) == before_graphs
+
+
+@pytest.mark.asyncio
+async def test_wrong_session_sheet_is_rejected_without_adapter_creation(
+    tmp_path: Path,
+) -> None:
+    service, manager, adapter, _, plotted = await _context(tmp_path)
+    await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id, name="force", x_roles=["time"],
+            y_roles=["force", "aux"]
+        )
+    )
+    foreign_book = manager.registry.register("foreign", ObjectType.BOOK, "ForeignBook")
+    foreign_sheet = manager.registry.register(
+        "foreign", ObjectType.SHEET, "ForeignSheet", parent_id=foreign_book.object_id
+    )
+    calls = len(adapter.template_create_calls)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.create_from_template(
+            CreateFromTemplateRequest(
+                template_name="force", sheet_id=foreign_sheet.object_id,
+                bindings={"time": "Time", "force": "Force", "aux": "Aux"}
+            )
+        )
+
+    assert caught.value.code is ErrorCode.OBJECT_NOT_FOUND
+    assert len(adapter.template_create_calls) == calls
+
+
+@pytest.mark.asyncio
+async def test_pair_change_during_adapter_entry_is_detected_and_created_graph_cleaned(
+    tmp_path: Path,
+) -> None:
+    class MutatingTemplateAdapter(FakeOriginAdapter):
+        def create_graph_from_template(self, path, *args, **kwargs):
+            path.write_bytes(path.read_bytes() + b"changed")
+            return super().create_graph_from_template(path, *args, **kwargs)
+
+    adapter = MutatingTemplateAdapter()
+    service, manager, _, imported, plotted = await _context(tmp_path, adapter)
+    await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id, name="force", x_roles=["time"],
+            y_roles=["force", "aux"]
+        )
+    )
+    before_ids = {item.object_id for item in await manager.list_objects()}
+    before_graphs = set(adapter.graph_records)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.create_from_template(
+            CreateFromTemplateRequest(
+                template_name="force", sheet_id=imported.sheet_id,
+                bindings={"time": "Time", "force": "Force", "aux": "Aux"}
+            )
+        )
+
+    assert caught.value.code is ErrorCode.TEMPLATE_INCOMPATIBLE
+    assert {item.object_id for item in await manager.list_objects()} == before_ids
+    assert set(adapter.graph_records) == before_graphs
+
+
+@pytest.mark.asyncio
+async def test_pair_becoming_invalid_during_adapter_entry_cleans_created_graph(
+    tmp_path: Path,
+) -> None:
+    class InvalidatingTemplateAdapter(FakeOriginAdapter):
+        def create_graph_from_template(self, path, *args, **kwargs):
+            created = super().create_graph_from_template(path, *args, **kwargs)
+            path.with_name(path.stem + ".template.json").write_text(
+                "not-json", encoding="utf-8"
+            )
+            return created
+
+    adapter = InvalidatingTemplateAdapter()
+    service, manager, _, imported, plotted = await _context(tmp_path, adapter)
+    await service.save_template(
+        SaveTemplateRequest(
+            graph_id=plotted.graph_id, name="force", x_roles=["time"],
+            y_roles=["force", "aux"]
+        )
+    )
+    before_ids = {item.object_id for item in await manager.list_objects()}
+    before_graphs = set(adapter.graph_records)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.create_from_template(
+            CreateFromTemplateRequest(
+                template_name="force", sheet_id=imported.sheet_id,
+                bindings={"time": "Time", "force": "Force", "aux": "Aux"}
+            )
+        )
+
+    assert caught.value.code is ErrorCode.TEMPLATE_INCOMPATIBLE
+    assert {item.object_id for item in await manager.list_objects()} == before_ids
+    assert set(adapter.graph_records) == before_graphs
+
+
+@pytest.mark.asyncio
+async def test_persistent_cleanup_failure_preserves_pair_and_reports_only_task_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = FakeOriginAdapter(template_failure="save_after_write")
+    service, _, _, _, plotted = await _context(tmp_path, adapter)
+    directory = tmp_path / "templates"
+    otpu = directory / "force.otpu"
+    metadata = directory / "force.template.json"
+    sibling = directory / "caller.txt"
+    otpu.write_bytes(b"old-otpu")
+    metadata.write_bytes(b"old-json")
+    sibling.write_bytes(b"caller")
+    real_unlink = Path.unlink
+    def deny_task_stage(path: Path, *args, **kwargs):
+        if ".tmp.otpu" in path.name:
+            raise PermissionError("persistent cleanup denial")
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", deny_task_stage)
+
+    with pytest.raises(OriginMCPError) as caught:
+        await service.save_template(
+            SaveTemplateRequest(
+                graph_id=plotted.graph_id, name="force", x_roles=["time"],
+                y_roles=["force", "aux"], overwrite=True
+            )
+        )
+
+    artifacts = [path for path in directory.iterdir() if ".tmp.otpu" in path.name]
+    assert caught.value.message.startswith("fake template save failed after writing")
+    assert "persistent cleanup denial" in caught.value.message
+    assert len(artifacts) == 1 and artifacts[0].name in caught.value.message
+    assert "caller.txt" not in caught.value.message
+    assert otpu.read_bytes() == b"old-otpu"
+    assert metadata.read_bytes() == b"old-json"
+    assert sibling.read_bytes() == b"caller"

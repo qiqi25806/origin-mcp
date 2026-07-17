@@ -88,20 +88,18 @@ class TemplateService:
     async def list_templates(self) -> TemplateListResult:
         def list_for_session(_: str) -> TemplateListResult:
             warnings: list[str] = []
-            candidates: set[str] = set()
-            try:
-                entries = list(self._directory.iterdir())
-            except OSError as exc:
-                raise OriginMCPError(
-                    ErrorCode.ORIGIN_ERROR,
-                    f"Cannot list template directory: {exc}",
-                ) from exc
-            for entry in entries:
-                if entry.name.endswith(".otpu"):
-                    candidates.add(entry.name[:-5])
-                elif entry.name.endswith(".template.json"):
-                    candidates.add(entry.name[:-14])
+            index = self._template_name_index()
             templates: list[TemplateInfo] = []
+            candidates: list[str] = []
+            for folded_name in sorted(index):
+                variants = index[folded_name]
+                if len(variants) != 1:
+                    warnings.append(
+                        "Ignored case-insensitive template name conflict: "
+                        + ", ".join(sorted(variants))
+                    )
+                    continue
+                candidates.extend(variants)
             for name in sorted(candidates):
                 try:
                     templates.append(self._load_pair(name).info)
@@ -171,26 +169,38 @@ class TemplateService:
                 x_column,
                 y_columns,
             )
+            try:
+                after_adapter = self._load_pair(request.template_name)
+            except BaseException as primary:
+                self._cleanup_created_graph(created.graph_name, primary)
+                raise AssertionError("unreachable")
+            if (
+                after_adapter.otpu_bytes != immediate.otpu_bytes
+                or after_adapter.metadata_bytes != immediate.metadata_bytes
+            ):
+                self._cleanup_created_graph(
+                    created.graph_name,
+                    self._incompatible("Template changed during adapter creation"),
+                )
             if len(created.plot_names) != len(y_columns):
                 self._cleanup_created_graph(
                     created.graph_name,
                     self._incompatible("Template produced an incompatible plot count"),
                 )
 
-            registered: list[tuple[str, ObjectType]] = []
-            bound: list[str] = []
+            preexisting_ids = {
+                item.object_id for item in self._manager.registry.list(session_id)
+            }
             try:
                 graph = self._manager.registry.register(
                     session_id, ObjectType.GRAPH, created.graph_name
                 )
-                registered.append((graph.object_id, ObjectType.GRAPH))
                 layer = self._manager.registry.register(
                     session_id,
                     ObjectType.LAYER,
                     created.layer_name,
                     parent_id=graph.object_id,
                 )
-                registered.append((layer.object_id, ObjectType.LAYER))
                 plots = []
                 bindings = []
                 for plot_name, y_column in zip(
@@ -202,7 +212,6 @@ class TemplateService:
                         plot_name,
                         parent_id=layer.object_id,
                     )
-                    registered.append((plot.object_id, ObjectType.PLOT))
                     plots.append(plot)
                     binding = PlotBinding(
                         plot_id=plot.object_id,
@@ -211,7 +220,6 @@ class TemplateService:
                         y=y_column,
                     )
                     self._manager.registry.bind_plot(binding)
-                    bound.append(plot.object_id)
                     bindings.append(binding)
                 return CreateFromTemplateResult(
                     template_name=metadata.name,
@@ -221,7 +229,10 @@ class TemplateService:
                     bindings=bindings,
                 )
             except BaseException as primary:
-                diagnostics = self._rollback_registration(bound, registered)
+                diagnostics = self._rollback_registry_to_snapshot(
+                    session_id,
+                    preexisting_ids,
+                )
                 try:
                     self._manager.adapter.delete_graph(created.graph_name)
                 except BaseException as cleanup:
@@ -237,6 +248,7 @@ class TemplateService:
         metadata: TemplateMetadata,
         overwrite: bool,
     ) -> SaveTemplateResult:
+        self._require_casefold_save_identity(metadata.name)
         otpu, metadata_path = self._pair_paths(metadata.name)
         self._validate_existing_target(otpu)
         self._validate_existing_target(metadata_path)
@@ -315,6 +327,7 @@ class TemplateService:
             ).template_name
         except ValidationError as exc:
             raise self._incompatible("Unsafe template name") from exc
+        self._require_unambiguous_load_identity(validated_name)
         raw_otpu = self._directory / f"{validated_name}.otpu"
         raw_metadata = self._directory / f"{validated_name}.template.json"
         if self._is_link_or_reparse(raw_otpu) or self._is_link_or_reparse(raw_metadata):
@@ -381,6 +394,42 @@ class TemplateService:
             self._managed_path(f"{name}.template.json"),
         )
 
+    def _template_name_index(self) -> dict[str, set[str]]:
+        index: dict[str, set[str]] = {}
+        try:
+            entries = self._directory.iterdir()
+            for entry in entries:
+                name: str | None = None
+                if entry.name.endswith(".otpu"):
+                    name = entry.name[:-5]
+                elif entry.name.endswith(".template.json"):
+                    name = entry.name[:-14]
+                if name is not None:
+                    index.setdefault(name.casefold(), set()).add(name)
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Cannot inspect template directory: {exc}",
+            ) from exc
+        return index
+
+    def _require_casefold_save_identity(self, name: str) -> None:
+        variants = self._template_name_index().get(name.casefold(), set())
+        if any(variant != name for variant in variants):
+            raise OriginMCPError(
+                ErrorCode.FILE_EXISTS,
+                "A case-insensitive template name conflict exists for "
+                f"{name}: {', '.join(sorted(variants))}",
+            )
+
+    def _require_unambiguous_load_identity(self, name: str) -> None:
+        variants = self._template_name_index().get(name.casefold(), set())
+        if variants and variants != {name}:
+            raise self._incompatible(
+                "Template name is ambiguous under case-insensitive matching: "
+                + ", ".join(sorted(variants))
+            )
+
     def _managed_path(self, filename: str) -> Path:
         path = self._manager.path_policy.require_output(
             self._directory / filename,
@@ -445,22 +494,45 @@ class TemplateService:
                 diagnostics.append(f"cleanup retry failed for {path.name}: {exc}")
         return diagnostics
 
-    def _rollback_registration(
+    def _rollback_registry_to_snapshot(
         self,
-        bound: list[str],
-        registered: list[tuple[str, ObjectType]],
+        session_id: str,
+        preexisting_ids: set[str],
     ) -> list[str]:
         diagnostics: list[str] = []
-        for plot_id in reversed(bound):
+        created = [
+            item
+            for item in self._manager.registry.list(session_id)
+            if item.object_id not in preexisting_ids
+        ]
+        created_plots = [
+            item for item in created if item.object_type is ObjectType.PLOT
+        ]
+        for plot in reversed(created_plots):
             try:
-                self._manager.registry.unbind_plot(plot_id)
+                self._manager.registry.unbind_plot(plot.object_id)
             except BaseException as exc:
-                diagnostics.append(f"registry unbind failed for {plot_id}: {exc}")
-        for object_id, object_type in reversed(registered):
+                diagnostics.append(
+                    f"registry unbind failed for {plot.object_id}: {exc}"
+                )
+        removal_order = {
+            ObjectType.PLOT: 0,
+            ObjectType.LAYER: 1,
+            ObjectType.GRAPH: 2,
+        }
+        created.sort(
+            key=lambda item: removal_order.get(item.object_type, 0)
+        )
+        for item in created:
             try:
-                self._manager.registry.unregister(object_id, object_type)
+                self._manager.registry.unregister(
+                    item.object_id,
+                    item.object_type,
+                )
             except BaseException as exc:
-                diagnostics.append(f"registry unregister failed for {object_id}: {exc}")
+                diagnostics.append(
+                    f"registry unregister failed for {item.object_id}: {exc}"
+                )
         return diagnostics
 
     def _cleanup_created_graph(

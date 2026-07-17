@@ -131,7 +131,7 @@ class SaveTemplateRequest(_RoleModel):
     name: str
     description: str = ""
     default_theme: str = "publication"
-    overwrite: bool = False
+    overwrite: bool = Field(default=False, strict=True)
 
     @field_validator("graph_id", "description", mode="before")
     @classmethod

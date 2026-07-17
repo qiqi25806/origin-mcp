@@ -241,13 +241,28 @@ class FakeOriginAdapter:
                 ErrorCode.OBJECT_NOT_FOUND,
                 f"Origin worksheet not found: {sheet_name}",
             )
-        graph_number = len(self.created_plots) + 1
-        graph_name = f"Graph{graph_number}"
-        layer_name = f"Layer{graph_number}"
-        first_plot = sum(len(item.plot_names) for item in self.created_plots) + 1
-        plot_names = [
-            f"Plot{index}" for index in range(first_plot, first_plot + len(y))
-        ]
+        graph_names = set(self.graph_records) | {
+            item.origin_name
+            for item in self.objects
+            if item.object_type is ObjectType.GRAPH
+        }
+        layer_names = {
+            item.origin_name
+            for item in self.objects
+            if item.object_type is ObjectType.LAYER
+        }
+        existing_plot_names = {
+            item.origin_name
+            for item in self.objects
+            if item.object_type is ObjectType.PLOT
+        }
+        graph_name = self._unique_numbered_name("Graph", graph_names)
+        layer_name = self._unique_numbered_name("Layer", layer_names)
+        plot_names: list[str] = []
+        for _ in y:
+            plot_name = self._unique_numbered_name("Plot", existing_plot_names)
+            existing_plot_names.add(plot_name)
+            plot_names.append(plot_name)
         created = FakeCreatedPlot(
             book_name=book_name,
             sheet_name=sheet_name,
