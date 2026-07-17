@@ -79,8 +79,17 @@ def test_project_metadata_uses_the_english_markdown_readme() -> None:
 
 def test_source_distribution_manifest_excludes_local_tests_and_artifacts() -> None:
     assert normalize_newlines(Path("MANIFEST.in").read_text(encoding="utf-8")) == (
-        "prune tests\n"
-        "global-exclude __pycache__ *.py[cod]\n"
+        "global-exclude *.py\n"
+        "recursive-include origin_mcp *.py\n"
+        "include README-zh.md\n"
+    )
+
+
+def test_standard_readme_is_a_bilingual_language_selector() -> None:
+    assert normalize_newlines(Path("README.md").read_text(encoding="utf-8")) == (
+        "# Origin MCP\n\n"
+        "- [English](README-en.md)\n"
+        "- [中文](README-zh.md)\n"
     )
 
 

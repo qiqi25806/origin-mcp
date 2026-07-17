@@ -1,2 +1,3 @@
-prune tests
-global-exclude __pycache__ *.py[cod]
+global-exclude *.py
+recursive-include origin_mcp *.py
+include README-zh.md
