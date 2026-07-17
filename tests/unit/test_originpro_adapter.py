@@ -40,6 +40,7 @@ class FakeOriginProAPI:
         self.lt_strings: dict[str, str] = {}
         self.lt_vars: dict[str, float] = {}
         self.lt_set_var_calls: list[tuple[str, float]] = []
+        self.lt_set_var_cleanup_error: BaseException | None = None
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
@@ -78,6 +79,12 @@ class FakeOriginProAPI:
         return True
 
     def set_lt_var(self, name: str, value: float) -> bool:
+        if (
+            value == 0
+            and len(self.lt_set_var_calls) >= 5
+            and self.lt_set_var_cleanup_error is not None
+        ):
+            raise self.lt_set_var_cleanup_error
         return self.LT_set_var(name, value)
 
     def exit(self) -> None:
@@ -150,6 +157,9 @@ class FakeWorksheet:
         self.lt_execute_calls: list[str] = []
         self.lt_execute_error: BaseException | None = None
         self.smooth_output: list[object] = [1.0, 2.0, 3.0]
+        self.set_label_error: BaseException | None = None
+        self.activate_error: BaseException | None = None
+        self.del_col_error: BaseException | None = None
 
     def from_df(self, frame: pd.DataFrame, addindex: bool) -> None:
         self.from_df_calls.append((frame.copy(deep=True), addindex))
@@ -191,6 +201,8 @@ class FakeWorksheet:
             self.labels.append("")
 
     def set_label(self, column: int, value: str, type: str = "L") -> None:
+        if self.set_label_error is not None:
+            raise self.set_label_error
         assert type == "L"
         previous = self.labels[column]
         self.labels[column] = value
@@ -198,6 +210,8 @@ class FakeWorksheet:
             self.values[value] = self.values.pop(previous)
 
     def activate(self) -> None:
+        if self.activate_error is not None:
+            raise self.activate_error
         self.activate_calls += 1
 
     def lt_exec(self, command: str) -> None:
@@ -207,6 +221,8 @@ class FakeWorksheet:
         self.values[self.labels[-1]] = list(self.smooth_output)
 
     def del_col(self, column: int) -> None:
+        if self.del_col_error is not None:
+            raise self.del_col_error
         label = self.labels.pop(column)
         self.values.pop(label, None)
 
@@ -263,6 +279,7 @@ class FakeGraphLayer:
         self.add_plot_calls: list[dict[str, object]] = []
         self.add_plot_error: BaseException | None = None
         self.rescale_calls = 0
+        self.rescale_error: BaseException | None = None
         self.plots: list[FakePlot] = []
         self.axes = {
             "x": FakeAxis((0.0, 2.0, 1.0), 1),
@@ -288,6 +305,8 @@ class FakeGraphLayer:
         return plot
 
     def rescale(self) -> None:
+        if self.rescale_error is not None:
+            raise self.rescale_error
         self.rescale_calls += 1
 
     def plot_list(self) -> list[FakePlot]:
@@ -1389,6 +1408,92 @@ def test_smooth_plot_post_creation_defects_rollback_exact_outputs(
     assert [item.plot_name for item in recorded.plots] == ["Plot1"]
     assert adapter._dirty is before_dirty
     assert all(value == 0 for value in origin_api.lt_vars.values())
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["set_label", "activate", "lt_exec", "add_plot", "rescale"],
+)
+def test_smooth_plot_unexpected_creation_defects_rollback_exact_outputs(
+    origin_api: FakeOriginProAPI,
+    failure_stage: str,
+) -> None:
+    adapter, worksheet, graph = _smoothing_source(origin_api)
+    before_labels = list(worksheet.labels)
+    before_plots = list(graph.layer.plots)
+    before_bindings = list(adapter._graph_bindings["Graph1"].plots)
+    before_dirty = adapter._dirty
+    primary = KeyError(f"{failure_stage} unexpected")
+
+    if failure_stage == "set_label":
+        worksheet.set_label_error = primary
+    elif failure_stage == "activate":
+        worksheet.activate_error = primary
+    elif failure_stage == "lt_exec":
+        worksheet.lt_execute_error = primary
+    elif failure_stage == "add_plot":
+        graph.layer.add_plot_error = primary
+    else:
+        graph.layer.rescale_error = primary
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.smooth_plot(
+            book_name="Book1",
+            sheet_name="SourceSheet",
+            graph_name="Graph1",
+            layer_name="Layer1",
+            source_plot_name="Plot1",
+            x="Time",
+            y="Force; delete -a",
+            method=SmoothMethod.MOVING_AVERAGE,
+            window=3,
+            polynomial_order=None,
+            fraction=None,
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+    assert str(primary) in caught.value.message
+    assert worksheet.labels == before_labels
+    assert graph.layer.plots == before_plots
+    assert adapter._graph_bindings["Graph1"].plots == before_bindings
+    assert adapter._dirty is before_dirty
+
+
+@pytest.mark.parametrize("cleanup_stage", ["private_variable", "object"])
+def test_smooth_plot_unexpected_cleanup_is_secondary_to_primary_failure(
+    origin_api: FakeOriginProAPI,
+    cleanup_stage: str,
+) -> None:
+    adapter, worksheet, _ = _smoothing_source(origin_api)
+    primary = RuntimeError("primary smooth failure")
+    cleanup = KeyError(f"{cleanup_stage} cleanup unexpected")
+    worksheet.lt_execute_error = primary
+    if cleanup_stage == "private_variable":
+        origin_api.lt_set_var_cleanup_error = cleanup
+    else:
+        worksheet.del_col_error = cleanup
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.smooth_plot(
+            book_name="Book1",
+            sheet_name="SourceSheet",
+            graph_name="Graph1",
+            layer_name="Layer1",
+            source_plot_name="Plot1",
+            x="Time",
+            y="Force; delete -a",
+            method=SmoothMethod.MOVING_AVERAGE,
+            window=3,
+            polynomial_order=None,
+            fraction=None,
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+    assert "primary smooth failure" in caught.value.message
+    assert "cleanup also failed" in caught.value.message
+    assert str(cleanup) in caught.value.message
 
 
 def test_create_plot_missing_exact_source_sheet_is_stable_object_error(

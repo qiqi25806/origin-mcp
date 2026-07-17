@@ -68,6 +68,14 @@ class ObjectRegistry:
                 ErrorCode.ORIGIN_ERROR,
                 f"Cannot unregister Origin object with registered children: {object_id}",
             )
+        if any(
+            binding.plot_id == object_id or binding.sheet_id == object_id
+            for binding in self._plot_bindings.values()
+        ):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Cannot unregister Origin object referenced by plot binding: {object_id}",
+            )
         del self._objects[object_id]
         self._plot_bindings.pop(object_id, None)
 

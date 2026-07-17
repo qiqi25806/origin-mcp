@@ -171,3 +171,48 @@ def test_unregister_rejects_parent_with_registered_children() -> None:
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert registry.get(graph.object_id) == graph
+
+
+def test_unregister_rejects_objects_still_referenced_by_plot_bindings() -> None:
+    registry = ObjectRegistry()
+    sheet = registry.register("session-001", ObjectType.SHEET, "Sheet1")
+    plot = registry.register("session-001", ObjectType.PLOT, "Plot1")
+    other_sheet = registry.register("session-002", ObjectType.SHEET, "OtherSheet")
+    other_plot = registry.register("session-002", ObjectType.PLOT, "OtherPlot")
+    binding = PlotBinding(
+        plot_id=plot.object_id,
+        sheet_id=sheet.object_id,
+        x="X",
+        y="Y",
+    )
+    other_binding = PlotBinding(
+        plot_id=other_plot.object_id,
+        sheet_id=other_sheet.object_id,
+        x="OtherX",
+        y="OtherY",
+    )
+    registry.bind_plot(binding)
+    registry.bind_plot(other_binding)
+
+    with pytest.raises(OriginMCPError) as sheet_caught:
+        registry.unregister(sheet.object_id, ObjectType.SHEET)
+    with pytest.raises(OriginMCPError) as plot_caught:
+        registry.unregister(plot.object_id, ObjectType.PLOT)
+
+    assert sheet_caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert sheet_caught.value.message == (
+        f"Cannot unregister Origin object referenced by plot binding: {sheet.object_id}"
+    )
+    assert plot_caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert plot_caught.value.message == (
+        f"Cannot unregister Origin object referenced by plot binding: {plot.object_id}"
+    )
+    assert registry.plot_binding(plot.object_id) == binding
+    assert registry.plot_binding(other_plot.object_id) == other_binding
+
+    registry.unbind_plot(plot.object_id)
+    registry.unregister(plot.object_id, ObjectType.PLOT)
+    registry.unregister(sheet.object_id, ObjectType.SHEET)
+
+    assert registry.plot_binding(other_plot.object_id) == other_binding
+    assert registry.get(other_sheet.object_id) == other_sheet

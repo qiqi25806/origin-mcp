@@ -721,13 +721,13 @@ class OriginProAdapter:
                     "Origin smoothing did not create a result plot",
                 )
             layer.rescale()
-        except (OriginMCPError, *_INSPECTION_EXCEPTIONS) as exc:
+        except Exception as exc:
             primary_error = exc
         finally:
             for variable in reversed(self._SMOOTH_VARIABLES):
                 try:
                     op.set_lt_var(variable, 0)
-                except _INSPECTION_EXCEPTIONS as exc:
+                except Exception as exc:
                     if cleanup_error is None:
                         cleanup_error = exc
 
@@ -1040,12 +1040,12 @@ class OriginProAdapter:
         if result_plot is not None:
             try:
                 layer.remove_plot(result_plot)
-            except _INSPECTION_EXCEPTIONS as exc:
+            except Exception as exc:
                 cleanup_error = exc
         try:
             if destination_index < worksheet.cols:
                 worksheet.del_col(destination_index)
-        except _INSPECTION_EXCEPTIONS as exc:
+        except Exception as exc:
             if cleanup_error is None:
                 cleanup_error = exc
         return cleanup_error
