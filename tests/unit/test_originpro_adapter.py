@@ -655,6 +655,48 @@ def test_save_graph_template_restores_modified_preview_sentinel(
     assert not target.exists()
 
 
+def test_save_graph_template_labels_preview_restore_cleanup_accurately(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = (tmp_path / "stage.otpu").resolve()
+    sentinel = target.with_suffix(".emf")
+    sentinel.write_bytes(b"original")
+    original_write_bytes = Path.write_bytes
+    cleanup_started = False
+
+    def fail_preview_restore(path: Path, data: bytes) -> int:
+        if path == sentinel and data == b"original":
+            raise OSError("preview restore failed")
+        return original_write_bytes(path, data)
+
+    def clear_variables_then_mutate_preview(name: str, value: str) -> bool:
+        nonlocal cleanup_started
+        origin_api.lt_set_str_calls.append((name, value))
+        origin_api.lt_strings[name] = value
+        if value == "" and not cleanup_started:
+            cleanup_started = True
+            original_write_bytes(sentinel, b"mutated")
+            monkeypatch.setattr(Path, "write_bytes", fail_preview_restore)
+        return True
+
+    origin_api.LT_set_str = clear_variables_then_mutate_preview
+    graph.LT_execute = lambda command: original_write_bytes(target, b"OTPU-template")
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.save_graph_template("Graph1", target)
+
+    assert "Origin template preview cleanup failed" in caught.value.message
+    assert "template variable cleanup failed" not in caught.value.message
+    assert "preview restore failed" in caught.value.message
+    assert not target.exists()
+
+
 @pytest.mark.parametrize("kind", ["preexisting", "directory", "empty"])
 def test_save_graph_template_rejects_non_owned_target_entry(
     origin_api: FakeOriginProAPI,
@@ -759,6 +801,7 @@ def test_create_template_rejects_reused_preexisting_page_without_destroy(
     template = (tmp_path / "managed.otpu").resolve()
     template.write_bytes(b"OTPU")
     existing = FakeGraph("Graph1")
+    existing.lname = "Original long name"
     origin_api.graphs[existing.name] = existing
     def reuse_existing(lname: str = "", *, template: str):
         existing.lname = lname
@@ -774,7 +817,163 @@ def test_create_template_rejects_reused_preexisting_page_without_destroy(
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert existing.destroy_calls == 0
+    assert existing.lname == "Original long name"
     assert adapter._graph_bindings["Graph1"].layer_name == "old"
+
+
+def test_create_template_distinct_wrapper_comparison_defect_never_owns_reused_page(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    existing = FakeGraph("Graph1")
+    existing.lname = "Exact prior long name"
+    comparison_error = RuntimeError("identity comparison defect")
+
+    class DefectiveHandle:
+        def __eq__(self, other: object) -> bool:
+            raise comparison_error
+
+    class PageWrapper:
+        def __init__(self) -> None:
+            self.obj = DefectiveHandle()
+
+        @property
+        def name(self) -> str:
+            return existing.name
+
+        @property
+        def lname(self) -> str:
+            return existing.lname
+
+        @lname.setter
+        def lname(self, value: str) -> None:
+            existing.lname = value
+
+        def destroy(self) -> None:
+            existing.destroy()
+
+    before_wrapper = PageWrapper()
+    returned_wrapper = PageWrapper()
+    origin_api.graphs[existing.name] = before_wrapper
+
+    def reuse(lname: str = "", *, template: str):
+        returned_wrapper.lname = lname
+        return returned_wrapper
+
+    origin_api.new_graph = reuse
+    adapter._graph_bindings["Graph1"] = originpro_module._GraphBinding("old", [])
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert existing.destroy_calls == 0
+    assert existing.lname == "Exact prior long name"
+    assert adapter._graph_bindings["Graph1"].layer_name == "old"
+
+
+def test_create_template_marker_restore_failure_is_secondary(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    restore_error = RuntimeError("long-name restore failed")
+
+    class RestoreFailGraph(FakeGraph):
+        def __init__(self) -> None:
+            self.fail_restore = False
+            super().__init__("Graph1")
+
+        @FakeGraph.lname.setter
+        def lname(self, value: str) -> None:
+            if self.fail_restore and value == "Original long name":
+                raise restore_error
+            FakeGraph.lname.fset(self, value)
+
+    existing = RestoreFailGraph()
+    existing.lname = "Original long name"
+    existing.fail_restore = True
+    origin_api.graphs[existing.name] = existing
+
+    def reuse(lname: str = "", *, template: str):
+        existing.lname = lname
+        return existing
+
+    origin_api.new_graph = reuse
+    adapter._graph_bindings["Graph1"] = originpro_module._GraphBinding("old", [])
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert "independently created graph candidate" in caught.value.message
+    assert "cleanup also failed" in caught.value.message
+    assert "long-name restore failed" in caught.value.message
+    assert isinstance(caught.value.__cause__, OriginMCPError)
+    assert existing.destroy_calls == 0
+    assert adapter._graph_bindings["Graph1"].layer_name == "old"
+
+
+def test_create_template_exact_reuse_restores_lname_before_marker_read(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    existing = FakeGraph("Graph1")
+    existing.lname = "Prior long name"
+    origin_api.graphs[existing.name] = existing
+
+    class MarkerReadFailWrapper:
+        name = "Graph1"
+        obj = object()
+
+        @property
+        def lname(self) -> str:
+            raise RuntimeError("marker read defect")
+
+        @lname.setter
+        def lname(self, value: str) -> None:
+            existing.lname = value
+
+        def destroy(self) -> None:
+            existing.destroy()
+
+    returned = MarkerReadFailWrapper()
+
+    def reuse(lname: str = "", *, template: str):
+        returned.lname = lname
+        return returned
+
+    origin_api.new_graph = reuse
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert "independently created graph candidate" in caught.value.message
+    assert existing.lname == "Prior long name"
+    assert existing.destroy_calls == 0
 
 
 def test_create_template_preserves_stale_binding_on_new_name_collision(
@@ -842,6 +1041,7 @@ def test_create_template_cleans_real_new_page_on_early_identity_failure(
 
         class PageProxy:
             name = "Created"
+            lname = ""
             obj = DefectiveHandle()
 
         origin_api.pages_results = [[], [PageProxy()]]

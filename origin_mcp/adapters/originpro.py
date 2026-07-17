@@ -67,6 +67,13 @@ class _GraphBinding:
     plots: list[_PlotBinding]
 
 
+@dataclass(frozen=True, slots=True)
+class _GraphPageSnapshot:
+    short_name: str
+    handle: object
+    long_name: str
+
+
 class OriginProAdapter:
     # OriginPro 1.1.15 accepts numeric plot IDs in GLayer.add_plot(). These
     # template/ID pairs follow Origin's Plot Type IDs reference table.
@@ -488,6 +495,8 @@ class OriginProAdapter:
         primary: BaseException | None = None
         result: AdapterTemplateSaveResult | None = None
         cleanup_errors: list[BaseException] = []
+        variable_cleanup_errors: list[BaseException] = []
+        preview_cleanup_errors: list[BaseException] = []
         try:
             graph.activate()
             op.LT_set_str(self._TEMPLATE_DIR_VARIABLE, str(normalized.parent))
@@ -520,18 +529,26 @@ class OriginProAdapter:
                 try:
                     op.LT_set_str(variable, "")
                 except Exception as exc:
-                    cleanup_errors.append(exc)
-            cleanup_errors.extend(
+                    variable_cleanup_errors.append(exc)
+            preview_cleanup_errors.extend(
                 self._cleanup_template_previews(preview_sentinels)
             )
-            if primary is None and cleanup_errors:
-                cleanup_cause = cleanup_errors[0]
+            if primary is None and variable_cleanup_errors:
+                cleanup_cause = variable_cleanup_errors.pop(0)
                 primary = OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     f"Origin template variable cleanup failed: {cleanup_cause}",
                 )
                 primary.__cause__ = cleanup_cause
-                cleanup_errors.clear()
+            elif primary is None and preview_cleanup_errors:
+                cleanup_cause = preview_cleanup_errors.pop(0)
+                primary = OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Origin template preview cleanup failed: {cleanup_cause}",
+                )
+                primary.__cause__ = cleanup_cause
+            cleanup_errors.extend(variable_cleanup_errors)
+            cleanup_errors.extend(preview_cleanup_errors)
             if primary is not None:
                 try:
                     if normalized.exists() or normalized.is_symlink():
@@ -590,9 +607,16 @@ class OriginProAdapter:
         y_indices = [labels.index(item) for item in y_columns]
         graph = None
         owns_graph = False
+        graph_cleanup_errors: list[BaseException] = []
         before_dirty = self._dirty
         try:
             before_pages = self._snapshot_graph_pages()
+            before_by_name = {page.short_name: page for page in before_pages}
+            if len(before_by_name) != len(before_pages):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin returned duplicate pre-existing graph short names",
+                )
             ownership_marker = f"__MCP_TEMPLATE_{uuid4().hex}"
             graph = op.new_graph(
                 lname=ownership_marker,
@@ -604,22 +628,40 @@ class OriginProAdapter:
                     "Origin did not create a graph from the managed template",
                 )
             returned_handle = getattr(graph, "obj", graph)
-            reused_by_identity = any(
-                returned_handle is handle for _, handle in before_pages
-            )
-            marker_matches = graph.lname == ownership_marker
-            owns_graph = marker_matches and not reused_by_identity
-            if owns_graph:
-                for _, handle in before_pages:
-                    if self._same_origin_object(returned_handle, handle):
-                        owns_graph = False
-                        break
-            if not owns_graph:
+            graph_name_error: Exception | None = None
+            try:
+                graph_name = self._require_origin_short_name(graph, "graph")
+            except Exception as exc:
+                graph_name = None
+                graph_name_error = exc
+            reused_page = before_by_name.get(graph_name) if graph_name is not None else None
+            if reused_page is not None:
+                try:
+                    graph.lname = reused_page.long_name
+                except Exception as exc:
+                    graph_cleanup_errors.append(exc)
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin did not return an independently created graph candidate",
                 )
-            graph_name = self._require_origin_short_name(graph, "graph")
+            marker_matches = graph.lname == ownership_marker
+            for page in before_pages:
+                if self._same_origin_object(returned_handle, page.handle):
+                    reused_page = page
+                    break
+            if reused_page is not None:
+                try:
+                    graph.lname = reused_page.long_name
+                except Exception as exc:
+                    graph_cleanup_errors.append(exc)
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin did not return an independently created graph candidate",
+                )
+            owns_graph = marker_matches
+            if graph_name_error is not None:
+                raise graph_name_error
+            assert graph_name is not None
             after_pages = self._snapshot_graph_pages()
             self._verify_new_graph_identity(
                 graph, graph_name, before_pages, after_pages
@@ -680,20 +722,27 @@ class OriginProAdapter:
             return created
         except OriginMCPError as exc:
             cleanup = self._destroy_failed_graph(graph if owns_graph else None)
+            if cleanup is not None:
+                graph_cleanup_errors.append(cleanup)
             self._dirty = before_dirty
-            if cleanup is None:
+            if not graph_cleanup_errors:
                 raise
             error = OriginMCPError(
                 exc.code,
-                f"{exc.message}; cleanup also failed: {cleanup}",
+                f"{exc.message}; cleanup also failed: "
+                + "; ".join(map(str, graph_cleanup_errors)),
             )
             raise error from exc
         except Exception as exc:
             cleanup = self._destroy_failed_graph(graph if owns_graph else None)
+            if cleanup is not None:
+                graph_cleanup_errors.append(cleanup)
             self._dirty = before_dirty
             message = f"Origin failed to create graph from template: {exc}"
-            if cleanup is not None:
-                message += f"; cleanup also failed: {cleanup}"
+            if graph_cleanup_errors:
+                message += "; cleanup also failed: " + "; ".join(
+                    map(str, graph_cleanup_errors)
+                )
             raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from exc
 
     def edit_graph(
@@ -1404,14 +1453,21 @@ class OriginProAdapter:
         return errors
 
     @classmethod
-    def _snapshot_graph_pages(cls) -> list[tuple[str, object]]:
+    def _snapshot_graph_pages(cls) -> list[_GraphPageSnapshot]:
         pages = list(op.pages("g"))
-        snapshot: list[tuple[str, object]] = []
+        snapshot: list[_GraphPageSnapshot] = []
         for page in pages:
+            long_name = page.lname
+            if type(long_name) is not str:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin returned an invalid graph long name",
+                )
             snapshot.append(
-                (
-                    cls._require_origin_short_name(page, "graph"),
-                    getattr(page, "obj", page),
+                _GraphPageSnapshot(
+                    short_name=cls._require_origin_short_name(page, "graph"),
+                    handle=getattr(page, "obj", page),
+                    long_name=long_name,
                 )
             )
         return snapshot
@@ -1421,11 +1477,11 @@ class OriginProAdapter:
         cls,
         graph: object,
         graph_name: str,
-        before: list[tuple[str, object]],
-        after: list[tuple[str, object]],
+        before: list[_GraphPageSnapshot],
+        after: list[_GraphPageSnapshot],
     ) -> None:
-        before_names = [name for name, _ in before]
-        after_names = [name for name, _ in after]
+        before_names = [page.short_name for page in before]
+        after_names = [page.short_name for page in after]
         new_names = [name for name in after_names if name not in before_names]
         if (
             len(set(before_names)) != len(before_names)
@@ -1439,7 +1495,9 @@ class OriginProAdapter:
                 "Origin did not return a genuinely new graph page",
             )
         returned_handle = getattr(graph, "obj", graph)
-        matching_handles = [handle for name, handle in after if name == graph_name]
+        matching_handles = [
+            page.handle for page in after if page.short_name == graph_name
+        ]
         if len(matching_handles) != 1 or not cls._same_origin_object(
             matching_handles[0], returned_handle
         ):
