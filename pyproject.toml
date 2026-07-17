@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "origin-mcp"
 version = "0.1.0"
+readme = { file = "README-en.md", content-type = "text/markdown" }
 requires-python = ">=3.11,<3.12"
 dependencies = ["mcp[cli]==1.28.1", "originpro==1.1.15", "pandas>=2.2,<3", "openpyxl>=3.1,<4", "pydantic>=2.8,<3"]
 

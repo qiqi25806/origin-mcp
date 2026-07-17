@@ -68,6 +68,22 @@ def test_direct_runtime_requirements_remain_in_sync() -> None:
     assert all(requirement in environment for requirement in RUNTIME_REQUIREMENTS)
 
 
+def test_project_metadata_uses_the_english_markdown_readme() -> None:
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+
+    assert project["project"]["readme"] == {
+        "file": "README-en.md",
+        "content-type": "text/markdown",
+    }
+
+
+def test_source_distribution_manifest_excludes_local_tests_and_artifacts() -> None:
+    assert normalize_newlines(Path("MANIFEST.in").read_text(encoding="utf-8")) == (
+        "prune tests\n"
+        "global-exclude __pycache__ *.py[cod]\n"
+    )
+
+
 def test_development_requirements_are_exact() -> None:
     assert nonblank_noncomment_lines(Path("requirements-dev.txt")) == [
         "-r requirements.txt",
