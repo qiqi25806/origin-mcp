@@ -2,17 +2,17 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add Origin-native smoothing, fitting, managed OTPU templates, and a complete Phase 1 MCP verification workflow.
+**Goal:** Add Origin-native smoothing, managed OTPU templates, and a complete Phase 1 MCP verification workflow.
 
-**Architecture:** Analysis services validate model-specific parameters and call narrowly scoped adapter methods that generate fixed Origin X-Function commands. Template storage pairs OTPU files with versioned JSON metadata and validates column roles before graph creation.
+**Architecture:** The analysis service validates smoothing parameters and calls a narrowly scoped adapter method that generates a fixed Origin X-Function command. Template storage pairs OTPU files with versioned JSON metadata and validates column roles before graph creation.
 
-**Tech Stack:** The completed foundation and plotting stacks, Origin `smooth`, `fitLR`, `fitpoly`, and `nlbegin`/`nlfit`/`nlend` X-Functions.
+**Tech Stack:** The completed foundation and plotting stacks, plus the Origin `smooth` X-Function and OTPU graph templates.
 
 ## Global Constraints
 
 - Complete the foundation and plotting plans first.
-- Origin performs smoothing and fitting; Python only validates, orchestrates, and structures results.
-- Original data columns remain unchanged; results use new columns and Origin report sheets.
+- Origin performs smoothing; Python only validates, orchestrates, and structures results.
+- Original data columns remain unchanged; smoothing results use new columns and Origin analysis relationships.
 - Only fixed, internally constructed LabTalk commands are permitted.
 - Templates consist of paired OTPU and JSON metadata under the configured template directory.
 - Maintain paired English and Chinese docs in the same commit.
@@ -53,73 +53,7 @@ git add origin_mcp tests
 git commit -m "feat: smooth Origin plots with native analysis"
 ```
 
-### Task 2: Linear and polynomial fitting
-
-**Files:**
-- Modify: `origin_mcp/services/analysis.py`
-- Modify: adapter implementations
-- Create: `tests/unit/test_regression_service.py`
-
-**Interfaces:**
-- Produces: `FitMethod` entries `linear` and `polynomial`; `FitRequest(plot_id, method, polynomial_order=None, confidence_level=0.95)`; `FitResult` with parameters, standard errors, confidence intervals, R², adjusted R², residual statistics, report ID, and curve ID.
-
-- [ ] **Step 1: Write failing regression tests**
-
-Seed exact linear data and assert parameter names and structured statistics. Parameterize polynomial orders 2 and 6; reject orders outside 2 through 6. Assert report and curve IDs are registered only after success.
-
-- [ ] **Step 2: Verify RED**
-
-Run: `pytest tests/unit/test_regression_service.py -v`.
-
-- [ ] **Step 3: Implement Origin-native regression**
-
-Use `fitLR iy:=<xy> a:=... b:=... aerr:=... berr:=... r:=... oy:=<dest>;` for linear regression and `fitpoly iy:=<xy> polyorder:=<order> coef:=<dataset> err:=<dataset> RSqCOD:=... AdjRSq:=... oy:=<dest>;` for polynomial regression. Read Origin result trees/datasets into `FitParameter` records, compute confidence bounds only from Origin-provided standard errors and the requested confidence level, preserve the report and output curve, and never recompute coefficients with NumPy/SciPy.
-
-- [ ] **Step 4: Verify GREEN**
-
-Run unit and MCP tests.
-
-- [ ] **Step 5: Commit**
-
-```powershell
-git add origin_mcp tests
-git commit -m "feat: fit linear and polynomial Origin models"
-```
-
-### Task 3: Exponential and Gaussian fitting
-
-**Files:**
-- Modify: `origin_mcp/services/analysis.py`
-- Modify: production and fake adapters
-- Create: `tests/unit/test_nonlinear_fit_service.py`
-
-**Interfaces:**
-- Adds `exponential` and `gaussian` to `FitMethod` using Origin functions `ExpGrow1` and `Gauss`.
-
-- [ ] **Step 1: Write failing nonlinear result tests**
-
-For fake successful results, assert parameter values, errors, lower/upper confidence limits, `fit_status`, iterations, R², adjusted R², RMSE, SSR, report ID, and fitted-curve ID. Assert a non-converged fit returns `ORIGIN_ERROR` with the Origin fit status.
-
-- [ ] **Step 2: Verify RED**
-
-Run: `pytest tests/unit/test_nonlinear_fit_service.py -v`.
-
-- [ ] **Step 3: Implement constrained NLFit sequence**
-
-Internally execute `nlbegin iy:=<xy> func:=ExpGrow1 nltree:=__mcpfit; nlfit; nlend 1;` or the same with `func:=Gauss`. Extract `__mcpfit.pN`, `eN`, `lN`, `uN`, parameter names, `cod`, `adjr`, `rmse`, `ssr`, `niter`, and `fitstatus`; locate the generated report and fit curve by names captured during this operation. Always close the NLFit session in a `finally` cleanup path.
-
-- [ ] **Step 4: Verify GREEN and expose `origin_fit_plot`**
-
-Run unit and MCP tests for all four fit methods.
-
-- [ ] **Step 5: Commit**
-
-```powershell
-git add origin_mcp tests
-git commit -m "feat: fit exponential and Gaussian Origin models"
-```
-
-### Task 4: Managed template metadata store
+### Task 2: Managed template metadata store
 
 **Files:**
 - Create: `origin_mcp/services/templates.py`
@@ -153,7 +87,7 @@ git add origin_mcp/services/templates.py origin_mcp/template_models.py origin_mc
 git commit -m "feat: manage Origin graph templates"
 ```
 
-### Task 5: Template adapter and MCP tools
+### Task 3: Template adapter and MCP tools
 
 **Files:**
 - Modify: `origin_mcp/adapters/originpro.py`
@@ -161,11 +95,11 @@ git commit -m "feat: manage Origin graph templates"
 - Create: `tests/mcp/test_analysis_template_tools.py`
 
 **Interfaces:**
-- Produces MCP tools `origin_save_template`, `origin_create_from_template`, and `origin_list_templates`; completes schemas for `origin_smooth_plot` and `origin_fit_plot`.
+- Produces the four analysis/template MCP tools `origin_smooth_plot`, `origin_save_template`, `origin_create_from_template`, and `origin_list_templates`.
 
 - [ ] **Step 1: Write failing MCP schema and workflow tests**
 
-List tools and assert all six analysis/template tool names. Through the fake adapter, smooth a plot, fit it, save a template, list it, and create a second graph from the template. Assert every response uses the standard envelope and all object IDs resolve through `origin_list_objects`.
+List tools and assert all four analysis/template tool names. Through the fake adapter, smooth a plot, save a template, list it, and create a second graph from the template. Assert every response uses the standard envelope and all object IDs resolve through `origin_list_objects`.
 
 - [ ] **Step 2: Verify RED**
 
@@ -186,7 +120,7 @@ git add origin_mcp tests/mcp/test_analysis_template_tools.py
 git commit -m "feat: expose Origin analysis and template tools"
 ```
 
-### Task 6: Complete Origin integration acceptance workflow
+### Task 4: Complete reduced Phase 1 Origin integration acceptance workflow
 
 **Files:**
 - Create: `tests/integration/test_origin_phase1_acceptance.py`
@@ -200,7 +134,7 @@ git commit -m "feat: expose Origin analysis and template tools"
 
 - [ ] **Step 1: Write the failing end-to-end acceptance test**
 
-Start visible Origin; import the CSV fixture; create a line-symbol graph; run Savitzky-Golay smoothing; run linear, polynomial, exponential, and Gaussian fits against suitable deterministic fixtures; inspect results; edit appearance; save OPJU; export four formats; save OTPU plus JSON; reuse the template with XLSX data; reject an outside-root path; reject an existing output without overwrite; assert source hashes unchanged; explicitly save or discard and close.
+Start visible Origin; import the CSV fixture; create a line-symbol graph; run Savitzky-Golay smoothing; inspect results; edit appearance; save OPJU; export PNG, TIFF, PDF, and SVG; save OTPU plus JSON metadata; reuse the template with XLSX data; reject an outside-root path; reject an existing output without overwrite; assert source hashes unchanged; explicitly save or discard and close.
 
 - [ ] **Step 2: Verify RED**
 
@@ -214,7 +148,7 @@ For each observed Origin error, first add a focused failing unit or integration 
 
 - [ ] **Step 4: Write paired guides and run final verification**
 
-Both guides document all analysis parameters, fit result fields, template metadata, failure behavior, and examples. Run:
+Both guides document all smoothing parameters, template metadata, failure behavior, and examples. Run:
 
 ```powershell
 & 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp pytest tests/unit tests/mcp -v

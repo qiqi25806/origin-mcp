@@ -4,7 +4,7 @@
 
 Build a local Python MCP server that controls OriginPro 2026 on Windows through the official `originpro` package and Origin's COM Automation interface. Phase 1 must make an independently launched Origin session reliable before a later phase adds attachment to an already-running interactive Origin instance.
 
-The server must import experimental data, create common two-dimensional plots, inspect graph objects and their source data, run native Origin smoothing and fitting, edit graph appearance, save Origin projects, export figures, and save and reuse Origin graph templates.
+The server must import experimental data, create common two-dimensional plots, inspect graph objects and their source data, run native Origin smoothing, edit graph appearance, save Origin projects, export figures, and save and reuse Origin graph templates.
 
 ## 2. Phase 1 Scope
 
@@ -15,7 +15,6 @@ The server must import experimental data, create common two-dimensional plots, i
 - Create line, scatter, line-and-symbol, column, area, histogram, box, and multi-curve plots.
 - Inspect graph pages, layers, plots, source columns, axis ranges, styles, missing values, and descriptive statistics.
 - Smooth source data with moving average, Savitzky-Golay, and LOWESS methods.
-- Fit source data with linear, polynomial order 2 through 6, single-exponential, and single-peak Gaussian models.
 - Edit canvas size, axes, fonts, titles, legends, grids, line colors, line styles, line widths, and symbols.
 - Save OPJU projects.
 - Export PNG, TIFF, PDF, and SVG figures with explicit size, DPI, and background settings where the format supports them.
@@ -72,7 +71,7 @@ origin_mcp/
     __init__.py
     data.py              # CSV and XLSX import workflows
     plotting.py          # common two-dimensional plot creation
-    analysis.py          # inspection, smoothing, and fitting
+    analysis.py          # inspection and smoothing
     styling.py           # partial style updates and built-in themes
     export.py            # project and figure output
     templates.py         # OTPU plus metadata catalog
@@ -125,7 +124,6 @@ The session may be visible or hidden, with visible mode as the default during Ph
 - `origin_create_plot`: create one of the supported Phase 1 plot types from registered source columns.
 - `origin_inspect_graph`: return graph structure, source bindings, style properties, axis ranges, missing-value counts, and descriptive source-data statistics.
 - `origin_smooth_plot`: run an Origin-native smoothing method, preserve the original data, create result columns, and add a result curve.
-- `origin_fit_plot`: run an Origin-native fit and return parameter estimates, standard errors, confidence intervals, R-squared, adjusted R-squared, residual statistics, report identifiers, and fitted-curve identifiers.
 
 ### 6.4 Style, output, and template tools
 
@@ -186,15 +184,6 @@ Smoothing methods have these Phase 1 parameters:
 
 The default behavior retains the original plot and adds the smoothed result. Origin-native result columns and analysis relationships remain in the OPJU project.
 
-Fit methods have these Phase 1 parameters:
-
-- Linear regression.
-- Polynomial regression of order 2 through 6.
-- Single-exponential regression.
-- Single-peak Gaussian regression.
-
-Origin performs the fit. The service converts its report into a stable structured result while retaining Origin report sheets and fitted curves.
-
 Graph inspection is object- and source-data-based. It does not infer meaning from exported pixels. Graph editing changes only properties present in the request. Built-in themes are `publication`, `presentation`, `minimal`, and `origin_default`.
 
 ## 9. Template Model
@@ -232,12 +221,11 @@ Tests marked as requiring OriginPro 2026 run on the local Windows machine and ve
 2. Import small CSV and XLSX fixtures derived from repository data.
 3. Create a basic multi-curve plot.
 4. Run one moving or Savitzky-Golay smoothing operation.
-5. Run one linear fit and inspect its structured results.
-6. Modify title, font, color, and line width.
-7. Save an OPJU project.
-8. Export PNG, TIFF, PDF, and SVG.
-9. Save an OTPU template and reuse it with a second fixture.
-10. Close the session using an explicit save or discard choice.
+5. Modify title, font, color, and line width.
+6. Save an OPJU project.
+7. Export PNG, TIFF, PDF, and SVG.
+8. Save an OTPU template and reuse it with a second fixture.
+9. Close the session using an explicit save or discard choice.
 
 ### 11.3 MCP smoke test
 
@@ -246,7 +234,7 @@ A subprocess starts the stdio server, initializes MCP, lists the tools, executes
 ## 12. Phase 1 Acceptance Criteria
 
 - All unit tests pass in the `origin-mcp` Anaconda environment.
-- The Origin integration workflow produces an editable OPJU project, Origin-native smoothing and fitting results, an OTPU template, and PNG, TIFF, PDF, and SVG exports from one CSV fixture.
+- The Origin integration workflow produces an editable OPJU project, Origin-native smoothing results, an OTPU template, and PNG, TIFF, PDF, and SVG exports from one CSV fixture.
 - The source fixture bytes remain unchanged.
 - A path outside `allowed_roots` is rejected with `PATH_NOT_ALLOWED`.
 - An existing output is rejected with `FILE_EXISTS` unless the request explicitly uses `overwrite=true`.

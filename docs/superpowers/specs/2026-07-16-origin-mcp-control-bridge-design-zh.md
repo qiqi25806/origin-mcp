@@ -4,7 +4,7 @@
 
 在 Windows 上构建一个本地 Python MCP 服务，通过 Origin 官方 `originpro` 包和 COM Automation 接口控制 OriginPro 2026。第一阶段优先保证由 MCP 独立启动的 Origin 会话稳定可靠；第二阶段再增加连接用户手动打开的 Origin 会话。
 
-服务必须支持导入实验数据、生成常用二维图、检查图形对象及其源数据、执行 Origin 原生平滑与拟合、编辑图形外观、保存 Origin 工程、导出图像，以及保存和复用 Origin 图形模板。
+服务必须支持导入实验数据、生成常用二维图、检查图形对象及其源数据、执行 Origin 原生平滑、编辑图形外观、保存 Origin 工程、导出图像，以及保存和复用 Origin 图形模板。
 
 ## 2. 第一阶段范围
 
@@ -15,7 +15,6 @@
 - 创建折线图、散点图、线加点图、柱状图、面积图、直方图、箱线图和多曲线图。
 - 检查图页、图层、曲线、源数据列、坐标范围、样式、缺失值和描述性统计。
 - 使用移动平均、Savitzky-Golay 和 LOWESS 方法平滑源数据。
-- 使用线性、2 至 6 阶多项式、单指数和单峰高斯模型拟合源数据。
 - 编辑画布尺寸、坐标轴、字体、标题、图例、网格、线条颜色、线型、线宽和符号。
 - 保存 OPJU 工程。
 - 导出 PNG、TIFF、PDF 和 SVG；在格式支持时设置尺寸、DPI 和背景。
@@ -72,7 +71,7 @@ origin_mcp/
     __init__.py
     data.py              # CSV 和 XLSX 导入
     plotting.py          # 常用二维绘图
-    analysis.py          # 检查、平滑和拟合
+    analysis.py          # 检查和平滑
     styling.py           # 局部样式更新和内置主题
     export.py            # 工程和图像输出
     templates.py         # OTPU 与元数据目录
@@ -125,7 +124,6 @@ origin-mcp.example.toml
 - `origin_create_plot`：使用已注册源数据列创建第一阶段支持的图形。
 - `origin_inspect_graph`：返回图形结构、数据绑定、样式属性、坐标范围、缺失值数量和源数据描述统计。
 - `origin_smooth_plot`：执行 Origin 原生平滑，保留原始数据，创建结果列并添加结果曲线。
-- `origin_fit_plot`：执行 Origin 原生拟合，返回参数估计、标准误差、置信区间、R²、调整 R²、残差统计、报告标识和拟合曲线标识。
 
 ### 6.4 样式、输出与模板工具
 
@@ -186,15 +184,6 @@ directory = "D:/PhD/codex-project/balance-forece_person-reader/origin_templates"
 
 默认保留原始曲线并添加平滑结果。Origin 原生结果列和分析关系保留在 OPJU 工程中。
 
-第一阶段拟合方法如下：
-
-- 线性回归。
-- 2 至 6 阶多项式回归。
-- 单指数回归。
-- 单峰高斯回归。
-
-拟合由 Origin 执行。服务把 Origin 报告转换成稳定的结构化结果，同时保留 Origin 报告表和拟合曲线。
-
 图形检查基于 Origin 对象和源数据，不从导出图片像素推断含义。图形编辑只修改请求中出现的属性。内置主题为 `publication`、`presentation`、`minimal` 和 `origin_default`。
 
 ## 9. 模板模型
@@ -232,12 +221,11 @@ origin_templates/
 2. 导入由仓库数据派生的小型 CSV 和 XLSX 测试夹具。
 3. 创建基本多曲线图。
 4. 执行一次移动平均或 Savitzky-Golay 平滑。
-5. 执行一次线性拟合并检查结构化结果。
-6. 修改标题、字体、颜色和线宽。
-7. 保存 OPJU 工程。
-8. 导出 PNG、TIFF、PDF 和 SVG。
-9. 保存 OTPU 模板，并使用第二份夹具复用模板。
-10. 通过明确的保存或放弃选项关闭会话。
+5. 修改标题、字体、颜色和线宽。
+6. 保存 OPJU 工程。
+7. 导出 PNG、TIFF、PDF 和 SVG。
+8. 保存 OTPU 模板，并使用第二份夹具复用模板。
+9. 通过明确的保存或放弃选项关闭会话。
 
 ### 11.3 MCP 冒烟测试
 
@@ -246,7 +234,7 @@ origin_templates/
 ## 12. 第一阶段验收标准
 
 - `origin-mcp` Anaconda 环境中的全部单元测试通过。
-- Origin 集成工作流从一个 CSV 夹具生成可编辑 OPJU、Origin 原生平滑与拟合结果、一个 OTPU 模板，以及 PNG、TIFF、PDF 和 SVG 输出。
+- Origin 集成工作流从一个 CSV 夹具生成可编辑 OPJU、Origin 原生平滑结果、一个 OTPU 模板，以及 PNG、TIFF、PDF 和 SVG 输出。
 - 源测试夹具的字节内容保持不变。
 - `allowed_roots` 之外的路径以 `PATH_NOT_ALLOWED` 拒绝。
 - 已存在的输出以 `FILE_EXISTS` 拒绝，除非请求明确使用 `overwrite=true`。
