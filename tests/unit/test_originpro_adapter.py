@@ -313,7 +313,7 @@ class FakeGraph:
             raise self.save_fig_error
         result = path if self.save_fig_result is None else self.save_fig_result
         if result:
-            Path(path).write_bytes(b"fake figure")
+            Path(result).write_bytes(b"fake figure")
         return result
 
     def SetWidth(self, value: float) -> None:
@@ -981,6 +981,54 @@ def test_raster_export_rejects_empty_save_fig_result(
         adapter.export_graph("Graph1", tmp_path / "force.png", "png", None)
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
+
+
+def test_tiff_export_moves_origin_canonical_tif_output_to_requested_tiff(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    target = tmp_path / "force.tiff"
+    canonical = target.with_suffix(".tif")
+    graph.save_fig_result = str(canonical)
+    origin_api.graphs[graph.name] = graph
+
+    adapter.export_graph("Graph1", target, "tiff", None)
+
+    assert target.read_bytes() == b"fake figure"
+    assert not canonical.exists()
+
+
+def test_tiff_canonical_output_move_failure_maps_to_origin_error(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    target = tmp_path / "force.tiff"
+    canonical = target.with_suffix(".tif")
+    graph.save_fig_result = str(canonical)
+    origin_api.graphs[graph.name] = graph
+    real_replace = Path.replace
+
+    def deny_canonical_move(path: Path, destination: Path) -> Path:
+        if path == canonical:
+            raise PermissionError("canonical TIFF move denied")
+        return real_replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", deny_canonical_move)
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.export_graph("Graph1", target, "tiff", None)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert isinstance(caught.value.__cause__, PermissionError)
+    assert "canonical TIFF move denied" in caught.value.message
+    assert canonical.read_bytes() == b"fake figure"
 
 
 @pytest.mark.parametrize("image_format", ["pdf", "svg"])
