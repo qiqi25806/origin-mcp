@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 
 import pandas as pd
 import pytest
@@ -9,7 +10,7 @@ import pywintypes
 from origin_mcp.adapters import originpro as originpro_module
 from origin_mcp.adapters.originpro import OriginProAdapter
 from origin_mcp.errors import ErrorCode, OriginMCPError
-from origin_mcp.models import PlotType
+from origin_mcp.models import PlotType, SmoothMethod
 
 
 class FakeOriginProAPI:
@@ -37,6 +38,8 @@ class FakeOriginProAPI:
         self.ocolor_calls: list[str] = []
         self.lt_set_str_calls: list[tuple[str, str]] = []
         self.lt_strings: dict[str, str] = {}
+        self.lt_vars: dict[str, float] = {}
+        self.lt_set_var_calls: list[tuple[str, float]] = []
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
@@ -68,6 +71,14 @@ class FakeOriginProAPI:
         self.lt_set_str_calls.append((name, value))
         self.lt_strings[name] = value
         return True
+
+    def LT_set_var(self, name: str, value: float) -> bool:
+        self.lt_set_var_calls.append((name, value))
+        self.lt_vars[name] = value
+        return True
+
+    def set_lt_var(self, name: str, value: float) -> bool:
+        return self.LT_set_var(name, value)
 
     def exit(self) -> None:
         self.exit_calls += 1
@@ -135,6 +146,10 @@ class FakeWorksheet:
         self.destroy_calls = 0
         self.labels = ["Time", "Force", "Aux"]
         self.values: dict[str, list[object]] = {}
+        self.activate_calls = 0
+        self.lt_execute_calls: list[str] = []
+        self.lt_execute_error: BaseException | None = None
+        self.smooth_output: list[object] = [1.0, 2.0, 3.0]
 
     def from_df(self, frame: pd.DataFrame, addindex: bool) -> None:
         self.from_df_calls.append((frame.copy(deep=True), addindex))
@@ -163,7 +178,37 @@ class FakeWorksheet:
         return list(self.labels)
 
     def to_list(self, column: str) -> list[object]:
-        return list(self.values[column])
+        label = self.labels[column] if isinstance(column, int) else column
+        return list(self.values[label])
+
+    @property
+    def cols(self) -> int:
+        return len(self.labels)
+
+    @cols.setter
+    def cols(self, value: int) -> None:
+        while len(self.labels) < value:
+            self.labels.append("")
+
+    def set_label(self, column: int, value: str, type: str = "L") -> None:
+        assert type == "L"
+        previous = self.labels[column]
+        self.labels[column] = value
+        if previous in self.values:
+            self.values[value] = self.values.pop(previous)
+
+    def activate(self) -> None:
+        self.activate_calls += 1
+
+    def lt_exec(self, command: str) -> None:
+        self.lt_execute_calls.append(command)
+        if self.lt_execute_error is not None:
+            raise self.lt_execute_error
+        self.values[self.labels[-1]] = list(self.smooth_output)
+
+    def del_col(self, column: int) -> None:
+        label = self.labels.pop(column)
+        self.values.pop(label, None)
 
 
 class FakePlot:
@@ -258,6 +303,9 @@ class FakeGraphLayer:
 
     def set_float(self, name: str, value: float) -> None:
         self.float_properties[name] = value
+
+    def remove_plot(self, plot: FakePlot) -> None:
+        self.plots.remove(plot)
 
 
 class FakeGraph:
@@ -1091,6 +1139,191 @@ def test_create_plot_destroys_only_new_graph_and_preserves_primary_error(
     assert "destroy failed" in caught.value.message
     assert created.destroy_calls == 1
     assert unrelated.destroy_calls == 0
+
+
+def _smoothing_source(
+    origin_api: FakeOriginProAPI,
+) -> tuple[OriginProAdapter, FakeWorksheet, FakeGraph]:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    worksheet.name = "SourceSheet"
+    worksheet.labels = ["Time", "Force; delete -a"]
+    worksheet.values = {
+        "Time": [0.0, 1.0, 2.0],
+        "Force; delete -a": [1.0, 3.0, 2.0],
+    }
+    origin_api.worksheets["[Book1]SourceSheet"] = worksheet
+    created = adapter.create_plot(
+        "SourceSheet",
+        PlotType.LINE,
+        "Time",
+        ["Force; delete -a"],
+        None,
+        book_name="Book1",
+    )
+    return adapter, worksheet, origin_api.graphs[created.graph_name]
+
+
+@pytest.mark.parametrize(
+    ("method", "window", "order", "fraction", "expected_command", "expected_values"),
+    [
+        (
+            SmoothMethod.MOVING_AVERAGE,
+            3,
+            None,
+            None,
+            OriginProAdapter._SMOOTH_COMMANDS[SmoothMethod.MOVING_AVERAGE],
+            (2, 3, 3, 0, 0.0),
+        ),
+        (
+            SmoothMethod.SAVITZKY_GOLAY,
+            5,
+            2,
+            None,
+            OriginProAdapter._SMOOTH_COMMANDS[SmoothMethod.SAVITZKY_GOLAY],
+            (2, 3, 5, 2, 0.0),
+        ),
+        (
+            SmoothMethod.LOWESS,
+            None,
+            None,
+            0.4,
+            OriginProAdapter._SMOOTH_COMMANDS[SmoothMethod.LOWESS],
+            (2, 3, 0, 0, 0.4),
+        ),
+    ],
+)
+def test_smooth_plot_uses_fixed_commands_and_private_numeric_variables(
+    origin_api: FakeOriginProAPI,
+    method: SmoothMethod,
+    window: int | None,
+    order: int | None,
+    fraction: float | None,
+    expected_command: str,
+    expected_values: tuple[int, int, int, int, float],
+) -> None:
+    adapter, worksheet, graph = _smoothing_source(origin_api)
+
+    result = adapter.smooth_plot(
+        book_name="Book1",
+        sheet_name="SourceSheet",
+        graph_name="Graph1",
+        layer_name="Layer1",
+        source_plot_name="Plot1",
+        x="Time",
+        y="Force; delete -a",
+        method=method,
+        window=window,
+        polynomial_order=order,
+        fraction=fraction,
+    )
+
+    assert worksheet.activate_calls == 1
+    assert worksheet.lt_execute_calls == [expected_command]
+    assert "Force" not in expected_command
+    assert "delete" not in expected_command
+    assigned = origin_api.lt_set_var_calls[:5]
+    assert tuple(value for _, value in assigned) == expected_values
+    assert all(value == 0 for _, value in origin_api.lt_set_var_calls[-5:])
+    assert result.book_name == "Book1"
+    assert result.sheet_name == "SourceSheet"
+    assert result.graph_name == "Graph1"
+    assert result.layer_name == "Layer1"
+    assert result.result_column_name.startswith("MCP_Smooth_")
+    assert result.result_plot_name == "Plot2"
+    assert result.report_name is None
+    assert worksheet.labels[-1] == result.result_column_name
+    assert graph.layer.add_plot_calls[-1] == {
+        "worksheet": worksheet,
+        "coly": 2,
+        "type": 200,
+        "colx": 0,
+    }
+
+
+def test_smooth_plot_origin_failure_cleans_only_new_column_and_preserves_cause(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter, worksheet, graph = _smoothing_source(origin_api)
+    before_labels = list(worksheet.labels)
+    before_plots = list(graph.layer.plots)
+    failure = pywintypes.com_error(-1, "smooth failed", None, None)
+    worksheet.lt_execute_error = failure
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.smooth_plot(
+            book_name="Book1",
+            sheet_name="SourceSheet",
+            graph_name="Graph1",
+            layer_name="Layer1",
+            source_plot_name="Plot1",
+            x="Time",
+            y="Force; delete -a",
+            method=SmoothMethod.MOVING_AVERAGE,
+            window=3,
+            polynomial_order=None,
+            fraction=None,
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is failure
+    assert worksheet.labels == before_labels
+    assert graph.layer.plots == before_plots
+
+
+def test_smooth_plot_rejects_unusable_output_and_cleans_new_column(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter, worksheet, graph = _smoothing_source(origin_api)
+    worksheet.smooth_output = [None, math.nan, math.inf]
+    before_labels = list(worksheet.labels)
+    before_plots = list(graph.layer.plots)
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.smooth_plot(
+            book_name="Book1",
+            sheet_name="SourceSheet",
+            graph_name="Graph1",
+            layer_name="Layer1",
+            source_plot_name="Plot1",
+            x="Time",
+            y="Force; delete -a",
+            method=SmoothMethod.LOWESS,
+            window=None,
+            polynomial_order=None,
+            fraction=0.5,
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert worksheet.labels == before_labels
+    assert graph.layer.plots == before_plots
+
+
+def test_cleanup_smoothing_removes_exact_created_plot_and_column(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter, worksheet, graph = _smoothing_source(origin_api)
+    before_labels = list(worksheet.labels)
+    source_plot = graph.layer.plots[0]
+    result = adapter.smooth_plot(
+        book_name="Book1",
+        sheet_name="SourceSheet",
+        graph_name="Graph1",
+        layer_name="Layer1",
+        source_plot_name="Plot1",
+        x="Time",
+        y="Force; delete -a",
+        method=SmoothMethod.MOVING_AVERAGE,
+        window=3,
+        polynomial_order=None,
+        fraction=None,
+    )
+
+    adapter.cleanup_smoothing(result)
+
+    assert worksheet.labels == before_labels
+    assert graph.layer.plots == [source_plot]
 
 
 def test_create_plot_missing_exact_source_sheet_is_stable_object_error(

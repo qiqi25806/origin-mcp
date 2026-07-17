@@ -19,6 +19,14 @@ from origin_mcp.models import (
 from origin_mcp.registry import ObjectRegistry
 from origin_mcp.security import PathPolicy
 from origin_mcp.services.data import DataService, import_request_from_tool
+from origin_mcp.services.analysis import (
+    AnalysisService,
+    OptionalStrictSmoothIntegerToolValue,
+    OptionalStrictSmoothNumberToolValue,
+    SmoothMethodToolValue,
+    StrictSmoothStringToolValue,
+    smooth_request_from_tool,
+)
 from origin_mcp.services.export import (
     ExportFormatToolValue,
     ExportService,
@@ -58,6 +66,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     inspection_service = InspectionService(manager)
     styling_service = StylingService(manager)
     export_service = ExportService(manager)
+    analysis_service = AnalysisService(manager)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -177,6 +186,33 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
         except OriginMCPError as exc:
             return exc.to_envelope()
 
+    @app.tool(name="origin_smooth_plot")
+    async def origin_smooth_plot(
+        plot_id: StrictSmoothStringToolValue,
+        method: SmoothMethodToolValue,
+        window: OptionalStrictSmoothIntegerToolValue = None,
+        polynomial_order: OptionalStrictSmoothIntegerToolValue = None,
+        fraction: OptionalStrictSmoothNumberToolValue = None,
+    ) -> dict[str, Any]:
+        """Add an Origin-native smoothing result to an existing plot layer."""
+        try:
+            result = await analysis_service.smooth(
+                smooth_request_from_tool(
+                    plot_id=plot_id,
+                    method=method,
+                    window=window,
+                    polynomial_order=polynomial_order,
+                    fraction=fraction,
+                )
+            )
+            return ToolEnvelope.success(
+                result,
+                warnings=result.warnings,
+                origin_messages=result.origin_messages,
+            ).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
     @app.tool(name="origin_edit_graph")
     async def origin_edit_graph(
         graph_id: str,
@@ -253,9 +289,13 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
             return exc.to_envelope()
 
     # FastMCP's default dynamic argument models ignore unknown fields. Close
-    # only these two strict public boundaries and regenerate their advertised
-    # schemas so runtime behavior and JSON Schema agree.
-    for tool_name in ("origin_export_graph", "origin_save_project"):
+    # strict public boundaries and regenerate their advertised schemas so
+    # runtime behavior and JSON Schema agree.
+    for tool_name in (
+        "origin_export_graph",
+        "origin_save_project",
+        "origin_smooth_plot",
+    ):
         tool = app._tool_manager.get_tool(tool_name)
         if tool is None:
             raise RuntimeError(f"Registered MCP tool is unavailable: {tool_name}")

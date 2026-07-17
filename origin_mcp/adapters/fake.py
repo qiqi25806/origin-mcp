@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 import threading
 import time
@@ -16,10 +17,11 @@ from origin_mcp.adapters.base import (
     AdapterPlotStyle,
     AdapterSession,
     AdapterStatus,
+    AdapterSmoothResult,
     CreatedGraph,
     ImportedSheet,
 )
-from origin_mcp.models import ObjectType, PlotType
+from origin_mcp.models import ObjectType, PlotType, SmoothMethod
 from origin_mcp.errors import ErrorCode, OriginMCPError
 
 
@@ -52,6 +54,27 @@ class FakeExportCall:
     width: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class FakeSmoothCall:
+    book_name: str
+    sheet_name: str
+    graph_name: str
+    layer_name: str
+    source_plot_name: str
+    x: str | None
+    y: str
+    method: SmoothMethod
+    window: int | None
+    polynomial_order: int | None
+    fraction: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class FakeSmoothingArtifact:
+    result: AdapterSmoothResult
+    objects: tuple[AdapterObject, ...]
+
+
 class FakeOriginAdapter:
     def __init__(
         self,
@@ -60,6 +83,9 @@ class FakeOriginAdapter:
         operation_delay: float = 0.0,
         version: str = "2026",
         style_failure_key: str | None = None,
+        smoothing_report: bool = False,
+        smoothing_warnings: tuple[str, ...] = (),
+        smoothing_messages: tuple[str, ...] = (),
     ) -> None:
         self.alive = False
         self.owns_instance = False
@@ -67,6 +93,9 @@ class FakeOriginAdapter:
         self.operation_delay = operation_delay
         self.version = version
         self.style_failure_key = style_failure_key
+        self.smoothing_report = smoothing_report
+        self.smoothing_warnings = smoothing_warnings
+        self.smoothing_messages = smoothing_messages
         self.visible = False
         self.project_path: Path | None = None
         self.objects: list[AdapterObject] = []
@@ -85,6 +114,8 @@ class FakeOriginAdapter:
         self.plot_styles: dict[tuple[str, str], dict[str, object]] = {}
         self.style_applications: list[FakeStyleApplication] = []
         self.export_calls: list[FakeExportCall] = []
+        self.smoothing_calls: list[FakeSmoothCall] = []
+        self.smoothing_artifacts: list[FakeSmoothingArtifact] = []
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -356,6 +387,159 @@ class FakeOriginAdapter:
             )
         )
 
+    def smooth_plot(
+        self,
+        *,
+        book_name: str,
+        sheet_name: str,
+        graph_name: str,
+        layer_name: str,
+        source_plot_name: str,
+        x: str | None,
+        y: str,
+        method: SmoothMethod,
+        window: int | None,
+        polynomial_order: int | None,
+        fraction: float | None,
+    ) -> AdapterSmoothResult:
+        self._require_alive()
+        try:
+            graph = self.graph_records[graph_name]
+            frame = self.sheet_frames_by_identity[(book_name, sheet_name)]
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                "Origin smoothing source was not found",
+            ) from exc
+        try:
+            source_index = graph.plot_names.index(source_plot_name)
+        except ValueError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin plot not found: {source_plot_name}",
+            ) from exc
+        if (
+            graph.layer_name != layer_name
+            or graph.sheet_name != sheet_name
+            or graph.book_name != book_name
+            or graph.y[source_index] != y
+            or graph.x != x
+            or y not in frame.columns
+        ):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin smoothing source does not match its registered binding",
+            )
+
+        sequence = len(self.smoothing_calls) + 1
+        result_column_name = f"Smooth{sequence}"
+        result_plot_name = f"SmoothPlot{sequence}"
+        report_name = f"SmoothReport{sequence}" if self.smoothing_report else None
+        call = FakeSmoothCall(
+            book_name,
+            sheet_name,
+            graph_name,
+            layer_name,
+            source_plot_name,
+            x,
+            y,
+            method,
+            window,
+            polynomial_order,
+            fraction,
+        )
+        result = AdapterSmoothResult(
+            book_name=book_name,
+            sheet_name=sheet_name,
+            graph_name=graph_name,
+            layer_name=layer_name,
+            result_column_name=result_column_name,
+            result_plot_name=result_plot_name,
+            report_name=report_name,
+            warnings=self.smoothing_warnings,
+            origin_messages=self.smoothing_messages,
+        )
+        created_objects = tuple(
+            [
+                AdapterObject(ObjectType.COLUMN, result_column_name, sheet_name),
+                AdapterObject(ObjectType.PLOT, result_plot_name, layer_name),
+            ]
+            + (
+                [AdapterObject(ObjectType.REPORT, report_name)]
+                if report_name is not None
+                else []
+            )
+        )
+        frame[result_column_name] = frame[y].copy()
+        self.sheet_columns_by_identity[(book_name, sheet_name)].append(
+            result_column_name
+        )
+        self.sheet_columns_by_name[sheet_name].append(result_column_name)
+        self.sheet_frames_by_name[sheet_name][result_column_name] = frame[y].copy()
+        updated = replace(
+            graph,
+            y=[*graph.y, result_column_name],
+            plot_names=[*graph.plot_names, result_plot_name],
+        )
+        self.graph_records[graph_name] = updated
+        self.created_plots[self.created_plots.index(graph)] = updated
+        self.plot_styles[(graph_name, result_plot_name)] = {}
+        self.objects.extend(created_objects)
+        self._graph_objects[graph_name] = (
+            *self._graph_objects[graph_name],
+            *created_objects,
+        )
+        self.smoothing_calls.append(call)
+        self.smoothing_artifacts.append(
+            FakeSmoothingArtifact(result=result, objects=created_objects)
+        )
+        self.dirty = True
+        return result
+
+    def cleanup_smoothing(self, result: AdapterSmoothResult) -> None:
+        self._require_alive()
+        artifact = next(
+            (
+                item
+                for item in self.smoothing_artifacts
+                if item.result.result_column_name == result.result_column_name
+                and item.result.book_name == result.book_name
+                and item.result.sheet_name == result.sheet_name
+            ),
+            None,
+        )
+        if artifact is None:
+            return
+        actual = artifact.result
+        frame = self.sheet_frames_by_identity[(actual.book_name, actual.sheet_name)]
+        frame.drop(columns=[actual.result_column_name], inplace=True)
+        self.sheet_frames_by_name[actual.sheet_name].drop(
+            columns=[actual.result_column_name], inplace=True
+        )
+        self.sheet_columns_by_identity[(actual.book_name, actual.sheet_name)].remove(
+            actual.result_column_name
+        )
+        self.sheet_columns_by_name[actual.sheet_name].remove(actual.result_column_name)
+        graph = self.graph_records[actual.graph_name]
+        updated = replace(
+            graph,
+            y=[item for item in graph.y if item != actual.result_column_name],
+            plot_names=[
+                item for item in graph.plot_names if item != actual.result_plot_name
+            ],
+        )
+        self.graph_records[actual.graph_name] = updated
+        self.created_plots[self.created_plots.index(graph)] = updated
+        self.plot_styles.pop((actual.graph_name, actual.result_plot_name), None)
+        identities = {id(item) for item in artifact.objects}
+        self.objects = [item for item in self.objects if id(item) not in identities]
+        self._graph_objects[actual.graph_name] = tuple(
+            item
+            for item in self._graph_objects[actual.graph_name]
+            if id(item) not in identities
+        )
+        self.smoothing_artifacts.remove(artifact)
+
     def delete_graph(self, graph_name: str) -> None:
         self._require_alive()
         try:
@@ -450,6 +634,8 @@ class FakeOriginAdapter:
         self.plot_styles.clear()
         self.style_applications.clear()
         self.export_calls.clear()
+        self.smoothing_calls.clear()
+        self.smoothing_artifacts.clear()
 
     def probe(self) -> bool:
         self._require_alive()

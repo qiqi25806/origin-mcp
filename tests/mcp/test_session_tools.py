@@ -22,6 +22,7 @@ FOUNDATION_TOOLS = {
     "origin_list_objects",
     "origin_import_data",
     "origin_create_plot",
+    "origin_smooth_plot",
     "origin_inspect_graph",
     "origin_edit_graph",
     "origin_export_graph",
@@ -80,6 +81,7 @@ async def test_session_tools_return_structured_envelopes(settings: Settings) -> 
             "graph": 0,
             "layer": 0,
             "plot": 0,
+            "column": 0,
             "report": 0,
         }
 
@@ -218,6 +220,110 @@ async def test_create_plot_tool_schema_and_structured_result(
         "origin_messages": [],
         "error": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_smooth_plot_tool_has_closed_schema_and_structured_result(
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "force.csv"
+    source.write_text("Time,Force\n0,1\n1,3\n2,2\n", encoding="utf-8")
+    adapter = FakeOriginAdapter(
+        smoothing_warnings=("window adjusted",),
+        smoothing_messages=("Origin smooth complete",),
+    )
+    app = create_app(settings, adapter)
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+        schema = tools["origin_smooth_plot"].inputSchema
+        assert schema["additionalProperties"] is False
+        method_schema = schema["properties"]["method"]
+        assert set(method_schema["enum"]) == {
+            "moving_average",
+            "savitzky_golay",
+            "lowess",
+        }
+        await client.call_tool("origin_start_session", {"visible": False})
+        imported = await client.call_tool(
+            "origin_import_data",
+            {"path": str(source), "x": "Time", "y": ["Force"]},
+        )
+        plotted = await client.call_tool(
+            "origin_create_plot",
+            {
+                "sheet_id": imported.structuredContent["data"]["sheet_id"],
+                "plot_type": "line",
+                "x": "Time",
+                "y": ["Force"],
+            },
+        )
+        result = await client.call_tool(
+            "origin_smooth_plot",
+            {
+                "plot_id": plotted.structuredContent["data"]["plot_ids"][0],
+                "method": "moving_average",
+                "window": 3,
+            },
+        )
+        listed = await client.call_tool("origin_list_objects", {})
+
+    assert result.structuredContent == {
+        "ok": True,
+        "data": {
+            "source_plot_id": "plot-001",
+            "result_column_id": "column-001",
+            "result_plot_id": "plot-002",
+            "method": "moving_average",
+            "report_id": None,
+        },
+        "warnings": ["window adjusted"],
+        "origin_messages": ["Origin smooth complete"],
+        "error": None,
+    }
+    listed_types = {
+        item["object_id"]: item["object_type"]
+        for item in listed.structuredContent["data"]
+    }
+    assert listed_types["column-001"] == "column"
+    assert listed_types["plot-002"] == "plot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"plot_id": 1, "method": "moving_average", "window": 3},
+        {"plot_id": "plot-001", "method": 1, "window": 3},
+        {"plot_id": "plot-001", "method": "moving_average", "window": True},
+        {"plot_id": "plot-001", "method": "moving_average", "window": "3"},
+        {
+            "plot_id": "plot-001",
+            "method": "savitzky_golay",
+            "window": 5,
+            "polynomial_order": "2",
+        },
+        {"plot_id": "plot-001", "method": "lowess", "fraction": True},
+        {"plot_id": "plot-001", "method": "lowess", "fraction": "0.5"},
+    ],
+)
+async def test_smooth_plot_tool_strictly_rejects_raw_scalar_coercion(
+    settings: Settings,
+    arguments: dict[str, object],
+) -> None:
+    app = create_app(settings, FakeOriginAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        await client.call_tool("origin_start_session", {"visible": False})
+        result = await client.call_tool("origin_smooth_plot", arguments)
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "INVALID_PARAMETER"
 
 
 @pytest.mark.asyncio

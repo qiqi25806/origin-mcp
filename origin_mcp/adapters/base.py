@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 
 import pandas as pd
 
-from origin_mcp.models import ObjectType, PlotType
+from origin_mcp.models import ObjectType, PlotType, SmoothMethod
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +44,19 @@ class CreatedGraph:
     graph_name: str
     layer_name: str
     plot_names: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterSmoothResult:
+    book_name: str
+    sheet_name: str
+    graph_name: str
+    layer_name: str
+    result_column_name: str
+    result_plot_name: str
+    report_name: str | None = None
+    warnings: tuple[str, ...] = ()
+    origin_messages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +138,24 @@ class OriginAdapter(Protocol):
         plot_names: list[str],
         style: dict[str, object],
     ) -> None: ...
+
+    def smooth_plot(
+        self,
+        *,
+        book_name: str,
+        sheet_name: str,
+        graph_name: str,
+        layer_name: str,
+        source_plot_name: str,
+        x: str | None,
+        y: str,
+        method: SmoothMethod,
+        window: int | None,
+        polynomial_order: int | None,
+        fraction: float | None,
+    ) -> AdapterSmoothResult: ...
+
+    def cleanup_smoothing(self, result: AdapterSmoothResult) -> None: ...
 
     def delete_graph(self, graph_name: str) -> None: ...
 

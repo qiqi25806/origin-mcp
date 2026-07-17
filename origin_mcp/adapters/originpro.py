@@ -18,11 +18,12 @@ from origin_mcp.adapters.base import (
     AdapterPlotStyle,
     AdapterSession,
     AdapterStatus,
+    AdapterSmoothResult,
     CreatedGraph,
     ImportedSheet,
 )
 from origin_mcp.errors import ErrorCode, OriginMCPError
-from origin_mcp.models import PlotType
+from origin_mcp.models import PlotType, SmoothMethod
 
 
 _COM_EXCEPTIONS = (OSError, RuntimeError, pywintypes.com_error)
@@ -90,6 +91,33 @@ class OriginProAdapter:
             "expGraph -sw type:=svg export:=page "
             "path:=__MCP_EXPORT_PATH$ filename:=__MCP_EXPORT_FILENAME$ "
             "overwrite:=replace;"
+        ),
+    }
+    _SMOOTH_SOURCE_VARIABLE = "__MCP_SMOOTH_SOURCE_COL"
+    _SMOOTH_DEST_VARIABLE = "__MCP_SMOOTH_DEST_COL"
+    _SMOOTH_WINDOW_VARIABLE = "__MCP_SMOOTH_WINDOW"
+    _SMOOTH_ORDER_VARIABLE = "__MCP_SMOOTH_ORDER"
+    _SMOOTH_FRACTION_VARIABLE = "__MCP_SMOOTH_FRACTION"
+    _SMOOTH_VARIABLES = (
+        _SMOOTH_SOURCE_VARIABLE,
+        _SMOOTH_DEST_VARIABLE,
+        _SMOOTH_WINDOW_VARIABLE,
+        _SMOOTH_ORDER_VARIABLE,
+        _SMOOTH_FRACTION_VARIABLE,
+    )
+    _SMOOTH_COMMANDS = {
+        SmoothMethod.MOVING_AVERAGE: (
+            "smooth iy:=col(__MCP_SMOOTH_SOURCE_COL) method:=aav "
+            "npts:=__MCP_SMOOTH_WINDOW oy:=col(__MCP_SMOOTH_DEST_COL);"
+        ),
+        SmoothMethod.SAVITZKY_GOLAY: (
+            "smooth iy:=col(__MCP_SMOOTH_SOURCE_COL) method:=sg "
+            "npts:=__MCP_SMOOTH_WINDOW polyorder:=__MCP_SMOOTH_ORDER "
+            "oy:=col(__MCP_SMOOTH_DEST_COL);"
+        ),
+        SmoothMethod.LOWESS: (
+            "smooth iy:=col(__MCP_SMOOTH_SOURCE_COL) method:=lw prop:=prop "
+            "span:=__MCP_SMOOTH_FRACTION oy:=col(__MCP_SMOOTH_DEST_COL);"
         ),
     }
 
@@ -591,6 +619,204 @@ class OriginProAdapter:
         self._graph_bindings.pop(graph_name, None)
         self._mark_dirty()
 
+    def smooth_plot(
+        self,
+        *,
+        book_name: str,
+        sheet_name: str,
+        graph_name: str,
+        layer_name: str,
+        source_plot_name: str,
+        x: str | None,
+        y: str,
+        method: SmoothMethod,
+        window: int | None,
+        polynomial_order: int | None,
+        fraction: float | None,
+    ) -> AdapterSmoothResult:
+        self._require_responsive()
+        self._validate_smoothing_parameters(
+            method, window, polynomial_order, fraction
+        )
+        worksheet = self._find_worksheet(sheet_name, book_name)
+        graph = self._find_exact_graph(graph_name)
+        try:
+            recorded = self._graph_bindings[graph_name]
+        except KeyError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin graph has no recorded binding: {graph_name}",
+            ) from exc
+        layer = next(
+            (item for item in graph if item.name == layer_name),
+            None,
+        )
+        source = next(
+            (
+                item
+                for item in recorded.plots
+                if item.plot_name == source_plot_name
+            ),
+            None,
+        )
+        if (
+            layer is None
+            or recorded.layer_name != layer_name
+            or source is None
+            or source.book_name != book_name
+            or source.sheet_name != sheet_name
+            or source.x != x
+            or source.y != y
+        ):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin smoothing source does not match its registered binding",
+            )
+        labels = [str(item) for item in worksheet.get_labels("L")]
+        try:
+            source_index = labels.index(y)
+            x_index = None if x is None else labels.index(x)
+        except ValueError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                "Origin smoothing source column was not found",
+            ) from exc
+
+        destination_name = self._unique_smoothing_column(labels)
+        destination_index = len(labels)
+        result_plot = None
+        primary_error: BaseException | None = None
+        cleanup_error: BaseException | None = None
+        variables = (
+            source_index + 1,
+            destination_index + 1,
+            0 if window is None else window,
+            0 if polynomial_order is None else polynomial_order,
+            0.0 if fraction is None else fraction,
+        )
+        try:
+            worksheet.cols = destination_index + 1
+            worksheet.set_label(destination_index, destination_name, "L")
+            worksheet.activate()
+            for variable, value in zip(self._SMOOTH_VARIABLES, variables, strict=True):
+                op.set_lt_var(variable, value)
+            worksheet.lt_exec(self._SMOOTH_COMMANDS[method])
+            values = worksheet.to_list(destination_index)
+            if not any(self._usable_numeric(value) for value in values):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin smoothing did not create a usable result column",
+                )
+            plot_kwargs = {"colx": x_index} if x_index is not None else {}
+            result_plot = layer.add_plot(
+                worksheet,
+                coly=destination_index,
+                type=200,
+                **plot_kwargs,
+            )
+            if result_plot is None:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin smoothing did not create a result plot",
+                )
+            layer.rescale()
+        except (OriginMCPError, *_INSPECTION_EXCEPTIONS) as exc:
+            primary_error = exc
+        finally:
+            for variable in reversed(self._SMOOTH_VARIABLES):
+                try:
+                    op.set_lt_var(variable, 0)
+                except _INSPECTION_EXCEPTIONS as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
+
+        if primary_error is not None:
+            object_cleanup = self._cleanup_smoothing_objects(
+                worksheet, layer, result_plot, destination_index
+            )
+            if cleanup_error is None:
+                cleanup_error = object_cleanup
+            message = f"Origin failed to smooth plot {source_plot_name}: {primary_error}"
+            if cleanup_error is not None:
+                message += f"; cleanup also failed: {cleanup_error}"
+            if isinstance(primary_error, OriginMCPError):
+                raise OriginMCPError(primary_error.code, message) from primary_error
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from primary_error
+        if cleanup_error is not None:
+            object_cleanup = self._cleanup_smoothing_objects(
+                worksheet, layer, result_plot, destination_index
+            )
+            message = f"Origin smoothing private-variable cleanup failed: {cleanup_error}"
+            if object_cleanup is not None:
+                message += f"; output cleanup also failed: {object_cleanup}"
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from cleanup_error
+
+        result = AdapterSmoothResult(
+            book_name=book_name,
+            sheet_name=sheet_name,
+            graph_name=graph_name,
+            layer_name=layer_name,
+            result_column_name=destination_name,
+            result_plot_name=result_plot.name,
+        )
+        recorded.plots.append(
+            _PlotBinding(
+                plot_name=result.result_plot_name,
+                book_name=book_name,
+                sheet_name=sheet_name,
+                x=x,
+                y=destination_name,
+            )
+        )
+        self._mark_dirty()
+        return result
+
+    def cleanup_smoothing(self, result: AdapterSmoothResult) -> None:
+        self._require_responsive()
+        worksheet = self._find_worksheet(result.sheet_name, result.book_name)
+        graph = self._find_exact_graph(result.graph_name)
+        layer = next(
+            (item for item in graph if item.name == result.layer_name),
+            None,
+        )
+        if layer is None:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin layer not found: {result.layer_name}",
+            )
+        labels = [str(item) for item in worksheet.get_labels("L")]
+        try:
+            column_index = labels.index(result.result_column_name)
+        except ValueError as exc:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin column not found: {result.result_column_name}",
+            ) from exc
+        result_plot = next(
+            (
+                item
+                for item in layer.plot_list()
+                if item.name == result.result_plot_name
+            ),
+            None,
+        )
+        cleanup_error = self._cleanup_smoothing_objects(
+            worksheet, layer, result_plot, column_index
+        )
+        if cleanup_error is not None:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin smoothing cleanup failed: {cleanup_error}",
+            ) from cleanup_error
+        recorded = self._graph_bindings.get(result.graph_name)
+        if recorded is not None:
+            recorded.plots[:] = [
+                item
+                for item in recorded.plots
+                if item.plot_name != result.result_plot_name
+            ]
+        self._mark_dirty()
+
     def export_graph(
         self,
         graph_name: str,
@@ -724,6 +950,97 @@ class OriginProAdapter:
         if not math.isfinite(numeric) or not numeric.is_integer():
             raise ValueError(f"Origin returned an invalid {field}")
         return int(numeric)
+
+    @staticmethod
+    def _validate_smoothing_parameters(
+        method: SmoothMethod,
+        window: int | None,
+        polynomial_order: int | None,
+        fraction: float | None,
+    ) -> None:
+        valid = False
+        if method is SmoothMethod.MOVING_AVERAGE:
+            valid = (
+                type(window) is int
+                and window > 0
+                and polynomial_order is None
+                and fraction is None
+            )
+        elif method is SmoothMethod.SAVITZKY_GOLAY:
+            valid = (
+                type(window) is int
+                and window > 0
+                and window % 2 == 1
+                and type(polynomial_order) is int
+                and 0 <= polynomial_order < window
+                and fraction is None
+            )
+        elif method is SmoothMethod.LOWESS:
+            valid = (
+                window is None
+                and polynomial_order is None
+                and type(fraction) in (int, float)
+                and math.isfinite(float(fraction))
+                and 0 < fraction <= 1
+            )
+        if not valid:
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Invalid method-specific Origin smoothing parameters",
+            )
+
+    @staticmethod
+    def _unique_smoothing_column(labels: list[str]) -> str:
+        while True:
+            candidate = f"MCP_Smooth_{uuid4().hex[:12]}"
+            if candidate not in labels:
+                return candidate
+
+    @staticmethod
+    def _usable_numeric(value: object) -> bool:
+        if isinstance(value, bool):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    @staticmethod
+    def _cleanup_smoothing_objects(
+        worksheet: object,
+        layer: object,
+        result_plot: object | None,
+        destination_index: int,
+    ) -> BaseException | None:
+        cleanup_error = None
+        if result_plot is not None:
+            try:
+                layer.remove_plot(result_plot)
+            except _INSPECTION_EXCEPTIONS as exc:
+                cleanup_error = exc
+        try:
+            if destination_index < worksheet.cols:
+                worksheet.del_col(destination_index)
+        except _INSPECTION_EXCEPTIONS as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        return cleanup_error
+
+    @staticmethod
+    def _find_exact_graph(graph_name: str):
+        try:
+            graph = op.find_graph(graph_name)
+        except _COM_EXCEPTIONS as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to resolve graph {graph_name}: {exc}",
+            ) from exc
+        if graph is None or graph.name != graph_name:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            )
+        return graph
 
     @staticmethod
     def _inspection_color(value: object) -> tuple[int, int, int]:

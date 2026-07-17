@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 T = TypeVar("T")
@@ -22,7 +22,82 @@ class ObjectType(str, Enum):
     GRAPH = "graph"
     LAYER = "layer"
     PLOT = "plot"
+    COLUMN = "column"
     REPORT = "report"
+
+
+class SmoothMethod(str, Enum):
+    MOVING_AVERAGE = "moving_average"
+    SAVITZKY_GOLAY = "savitzky_golay"
+    LOWESS = "lowess"
+
+
+class SmoothRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plot_id: str
+    method: SmoothMethod
+    window: int | None = None
+    polynomial_order: int | None = None
+    fraction: int | float | None = Field(default=None, allow_inf_nan=False)
+
+    @field_validator("plot_id", mode="before")
+    @classmethod
+    def _require_strict_non_empty_plot_id(cls, value: object) -> object:
+        if type(value) is not str or not value.strip():
+            raise ValueError("plot_id must be a non-empty string")
+        return value
+
+    @field_validator("window", "polynomial_order", mode="before")
+    @classmethod
+    def _require_strict_integers(cls, value: object) -> object:
+        if value is not None and type(value) is not int:
+            raise ValueError("must be a strict integer")
+        return value
+
+    @field_validator("fraction", mode="before")
+    @classmethod
+    def _require_strict_number(cls, value: object) -> object:
+        if value is not None and type(value) not in (int, float):
+            raise ValueError("must be a strict integer or float")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_method_parameters(self) -> SmoothRequest:
+        if self.method is SmoothMethod.MOVING_AVERAGE:
+            if self.window is None or self.window <= 0:
+                raise ValueError("moving_average requires a positive window")
+            if self.polynomial_order is not None or self.fraction is not None:
+                raise ValueError("moving_average accepts only window")
+        elif self.method is SmoothMethod.SAVITZKY_GOLAY:
+            if self.window is None or self.window <= 0 or self.window % 2 == 0:
+                raise ValueError("savitzky_golay requires a positive odd window")
+            if (
+                self.polynomial_order is None
+                or self.polynomial_order < 0
+                or self.polynomial_order >= self.window
+            ):
+                raise ValueError(
+                    "savitzky_golay requires 0 <= polynomial_order < window"
+                )
+            if self.fraction is not None:
+                raise ValueError("savitzky_golay does not accept fraction")
+        else:
+            if self.fraction is None or not 0 < self.fraction <= 1:
+                raise ValueError("lowess requires 0 < fraction <= 1")
+            if self.window is not None or self.polynomial_order is not None:
+                raise ValueError("lowess accepts only fraction")
+        return self
+
+
+class SmoothResult(BaseModel):
+    source_plot_id: str
+    result_column_id: str
+    result_plot_id: str
+    method: SmoothMethod
+    report_id: str | None = None
+    warnings: list[str] = Field(default_factory=list, exclude=True)
+    origin_messages: list[str] = Field(default_factory=list, exclude=True)
 
 
 class PlotType(str, Enum):

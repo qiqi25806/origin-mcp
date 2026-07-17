@@ -287,6 +287,7 @@ async def test_registered_object_counts_include_zero_and_multiple_types() -> Non
         "graph": 0,
         "layer": 0,
         "plot": 1,
+        "column": 0,
         "report": 0,
     }
 
