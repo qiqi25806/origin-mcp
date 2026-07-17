@@ -13,6 +13,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from origin_mcp.adapters.fake import FakeOriginAdapter
 from origin_mcp.app import create_app
 from origin_mcp.config import Settings
+from origin_mcp.errors import ErrorCode, OriginMCPError
 
 
 FOUNDATION_TOOLS = {
@@ -110,6 +111,32 @@ async def test_origin_errors_return_failure_envelopes(settings: Settings) -> Non
 
     assert result.structuredContent["ok"] is False
     assert result.structuredContent["error"]["code"] == "SESSION_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_start_failure_returns_actionable_origin_error_envelope(
+    settings: Settings,
+) -> None:
+    class StartFailingAdapter(FakeOriginAdapter):
+        def start(self, visible: bool):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin failed to start. Verify that compatible 64-bit OriginPro is "
+                "installed and licensed, that first-run setup has completed, and that "
+                "Python and Origin bitness match.",
+            )
+
+    app = create_app(settings, StartFailingAdapter())
+
+    async with create_connected_server_and_client_session(
+        app, raise_exceptions=True
+    ) as client:
+        result = await client.call_tool("origin_start_session", {"visible": False})
+
+    assert result.structuredContent["ok"] is False
+    assert result.structuredContent["error"]["code"] == "ORIGIN_ERROR"
+    for fragment in ("installed", "licensed", "first-run", "64-bit"):
+        assert fragment in result.structuredContent["error"]["message"]
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ class FakeOriginProAPI:
         self.save_writes_output = True
         self.save_output = b"fake Origin project"
         self.show_calls: list[bool] = []
+        self.show_error: BaseException | None = None
         self.created_worksheets: list[FakeWorksheet] = []
         self.new_sheet_error: RuntimeError | None = None
         self.new_sheet_calls: list[tuple[str, str]] = []
@@ -52,6 +53,8 @@ class FakeOriginProAPI:
 
     def set_show(self, visible: bool) -> None:
         self.show_calls.append(visible)
+        if self.show_error is not None:
+            raise self.show_error
 
     def get_lt_str(self, expression: str) -> str:
         if expression == "$(@V)":
@@ -462,6 +465,29 @@ def test_status_reports_origin_modified_state(origin_api: FakeOriginProAPI) -> N
     origin_api.modified = True
 
     assert adapter.status().dirty is True
+
+
+@pytest.mark.parametrize("cleanup_error", [None, RuntimeError("exit failed")])
+def test_start_failure_includes_actionable_origin_guidance(
+    origin_api: FakeOriginProAPI,
+    cleanup_error: RuntimeError | None,
+) -> None:
+    adapter = OriginProAdapter()
+    startup_error = pywintypes.com_error(-1, "startup failed", None, None)
+    origin_api.show_error = startup_error
+    origin_api.exit_error = cleanup_error
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.start(visible=False)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is startup_error
+    if cleanup_error is None:
+        assert "startup failed" in caught.value.message
+    else:
+        assert "exit failed" in caught.value.message
+    for fragment in ("installed", "licensed", "first-run", "64-bit"):
+        assert fragment in caught.value.message
 
 
 def test_save_graph_template_uses_fixed_command_private_strings_and_exact_output(

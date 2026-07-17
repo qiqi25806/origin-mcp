@@ -146,6 +146,10 @@ class OriginProAdapter:
         self._graph_bindings: dict[str, _GraphBinding] = {}
 
     def start(self, visible: bool) -> AdapterSession:
+        guidance = (
+            " Verify that compatible 64-bit OriginPro is installed and licensed, "
+            "that first-run setup has completed, and that Python and Origin bitness match."
+        )
         if self._owns_instance:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
@@ -166,12 +170,12 @@ class OriginProAdapter:
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin failed to start and its independent instance "
-                    f"could not be closed: {cleanup_exc}",
+                    f"could not be closed: {cleanup_exc}{guidance}",
                 ) from exc
             self._release_ownership()
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
-                f"Origin failed to start: {exc}",
+                f"Origin failed to start: {exc}{guidance}",
             ) from exc
 
         self._responsive = True
