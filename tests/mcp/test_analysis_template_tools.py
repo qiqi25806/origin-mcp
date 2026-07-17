@@ -74,6 +74,18 @@ async def test_exact_analysis_template_surface_and_closed_schemas(settings: Sett
             "x_roles": ["x"], "y_roles": ["y"],
         }),
         ("origin_save_template", {
+            "graph_id": 7, "name": "force", "x_roles": ["x"],
+            "y_roles": ["y"],
+        }),
+        ("origin_save_template", {
+            "graph_id": "graph-001", "name": 7, "x_roles": ["x"],
+            "y_roles": ["y"],
+        }),
+        ("origin_save_template", {
+            "graph_id": "graph-001", "name": "force", "description": 7,
+            "x_roles": ["x"], "y_roles": ["y"],
+        }),
+        ("origin_save_template", {
             "graph_id": "graph-001", "name": "force", "x_roles": "x",
             "y_roles": ["y"],
         }),
@@ -81,11 +93,39 @@ async def test_exact_analysis_template_surface_and_closed_schemas(settings: Sett
             "graph_id": "graph-001", "name": "force", "x_roles": [1],
             "y_roles": ["y"],
         }),
+        ("origin_save_template", {
+            "graph_id": "graph-001", "name": "force", "x_roles": [""],
+            "y_roles": ["y"],
+        }),
+        ("origin_save_template", {
+            "graph_id": "graph-001", "name": "force", "x_roles": [["x"]],
+            "y_roles": ["y"],
+        }),
+        ("origin_save_template", {
+            "graph_id": "graph-001", "name": "force", "x_roles": ["x"],
+            "y_roles": ["y"], "unexpected": True,
+        }),
+        ("origin_create_from_template", {
+            "template_name": 7, "sheet_id": "sheet-001", "bindings": {"x": "X"},
+        }),
+        ("origin_create_from_template", {
+            "template_name": "force", "sheet_id": 7, "bindings": {"x": "X"},
+        }),
         ("origin_create_from_template", {
             "template_name": "force", "sheet_id": "sheet-001", "bindings": [],
         }),
         ("origin_create_from_template", {
             "template_name": "force", "sheet_id": "sheet-001", "bindings": {"x": 1},
+        }),
+        ("origin_create_from_template", {
+            "template_name": "force", "sheet_id": "sheet-001", "bindings": {"": "X"},
+        }),
+        ("origin_create_from_template", {
+            "template_name": "force", "sheet_id": "sheet-001", "bindings": {"x": ""},
+        }),
+        ("origin_create_from_template", {
+            "template_name": "force", "sheet_id": "sheet-001",
+            "bindings": {"x": "X"}, "unexpected": True,
         }),
         ("origin_list_templates", {"unexpected": "value"}),
     ],
@@ -115,7 +155,11 @@ async def test_fake_template_workflow_returns_envelopes_and_resolvable_ids(
     second.write_text(
         "Time,Force,Smoothed\n0,2,2\n1,4,3\n2,1,2\n", encoding="utf-8"
     )
-    adapter = FakeOriginAdapter()
+    adapter = FakeOriginAdapter(
+        smoothing_report=True,
+        smoothing_warnings=("smoothing warning",),
+        smoothing_messages=("Origin smoothing message",),
+    )
     app = create_app(settings, adapter)
     async with create_connected_server_and_client_session(app, raise_exceptions=True) as client:
         await client.call_tool("origin_start_session", {"visible": False})
@@ -130,6 +174,14 @@ async def test_fake_template_workflow_returns_envelopes_and_resolvable_ids(
             "plot_id": plotted.structuredContent["data"]["plot_ids"][0],
             "method": "moving_average", "window": 3,
         })
+        adapter.template_failure = "save_after_write"
+        failed_save = await client.call_tool("origin_save_template", {
+            "graph_id": plotted.structuredContent["data"]["graph_id"],
+            "name": "failed", "x_roles": ["time"],
+            "y_roles": ["force", "smooth"],
+        })
+        adapter.template_failure = None
+        failed_save_entries = sorted(path.name for path in settings.template_directory.iterdir())
         saved = await client.call_tool("origin_save_template", {
             "graph_id": plotted.structuredContent["data"]["graph_id"],
             "name": "force", "description": "Force template",
@@ -175,10 +227,32 @@ async def test_fake_template_workflow_returns_envelopes_and_resolvable_ids(
         })
         adapter.template_failure = None
         objects = await client.call_tool("origin_list_objects", {})
+        await client.call_tool("origin_close_session", {"action": "discard"})
+        await client.call_tool("origin_start_session", {"visible": False})
+        stale = await client.call_tool("origin_create_from_template", {
+            "template_name": "force",
+            "sheet_id": imported2.structuredContent["data"]["sheet_id"],
+            "bindings": {
+                "time": "Time", "force": "Force", "smooth": "Smoothed",
+            },
+        })
 
     assert saved.structuredContent["ok"] is True
     assert smoothed.structuredContent["ok"] is True
+    assert smoothed.structuredContent["warnings"] == ["smoothing warning"]
+    assert smoothed.structuredContent["origin_messages"] == [
+        "Origin smoothing message"
+    ]
     assert ".tmp." not in str(saved.structuredContent["data"])
+    assert failed_save.structuredContent["error"]["code"] == "ORIGIN_ERROR"
+    assert failed_save_entries == []
+    saved_data = saved.structuredContent["data"]
+    otpu_path = Path(saved_data["otpu_path"])
+    metadata_path = Path(saved_data["metadata_path"])
+    assert otpu_path.read_bytes().startswith(b"OTPU")
+    metadata_text = metadata_path.read_text(encoding="utf-8")
+    assert '"name": "force"' in metadata_text
+    assert '"description": "Force template"' in metadata_text
     assert listed.structuredContent["ok"] is True
     assert listed.structuredContent["warnings"] == []
     assert listed.structuredContent["data"]["templates"][0]["metadata"]["name"] == "force"
@@ -193,10 +267,28 @@ async def test_fake_template_workflow_returns_envelopes_and_resolvable_ids(
     assert {
         smooth_output["result_column_id"], smooth_output["result_plot_id"]
     } <= ids
+    returned_ids = {
+        imported.structuredContent["data"]["book_id"],
+        imported.structuredContent["data"]["sheet_id"],
+        plotted.structuredContent["data"]["graph_id"],
+        plotted.structuredContent["data"]["layer_id"],
+        *plotted.structuredContent["data"]["plot_ids"],
+        imported2.structuredContent["data"]["book_id"],
+        imported2.structuredContent["data"]["sheet_id"],
+    }
+    if smooth_output["report_id"] is not None:
+        returned_ids.add(smooth_output["report_id"])
+    assert returned_ids <= ids
     assert duplicate.structuredContent["error"]["code"] == "FILE_EXISTS"
     assert incompatible.structuredContent["error"]["code"] == "TEMPLATE_INCOMPATIBLE"
     assert unknown.structuredContent["error"]["code"] == "TEMPLATE_INCOMPATIBLE"
     assert failed.structuredContent["error"]["code"] == "ORIGIN_ERROR"
+    assert stale.structuredContent["error"]["code"] == "OBJECT_NOT_FOUND"
+    for response in (
+        saved, listed, created, duplicate, incompatible, unknown, failed, stale,
+    ):
+        assert response.structuredContent["warnings"] == []
+        assert response.structuredContent["origin_messages"] == []
     assert len(objects.structuredContent["data"]) == len(
         before_failure.structuredContent["data"]
     )

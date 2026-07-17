@@ -460,17 +460,27 @@ class OriginProAdapter:
             or requested.suffix.lower() != ".otpu"
             or not normalized.parent.is_dir()
             or requested.is_symlink()
+            or requested.exists()
         ):
             raise OriginMCPError(
                 ErrorCode.INVALID_PARAMETER,
                 "Template path must be an absolute .otpu path in an existing directory",
             )
         graph = self._find_exact_graph(graph_name)
-        task_outputs = [
-            normalized,
-            normalized.with_suffix(".emf"),
-            normalized.with_suffix(".bmp"),
-        ]
+        preview_paths = [normalized.with_suffix(".emf"), normalized.with_suffix(".bmp")]
+        preview_sentinels: dict[Path, bytes | None] = {}
+        try:
+            for preview in preview_paths:
+                preview_sentinels[preview] = (
+                    preview.read_bytes()
+                    if preview.is_file() and not preview.is_symlink()
+                    else None
+                )
+        except OSError as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin template preview ownership could not be recorded: {exc}",
+            ) from exc
         primary: BaseException | None = None
         result: AdapterTemplateSaveResult | None = None
         cleanup_errors: list[BaseException] = []
@@ -479,12 +489,7 @@ class OriginProAdapter:
             op.LT_set_str(self._TEMPLATE_DIR_VARIABLE, str(normalized.parent))
             op.LT_set_str(self._TEMPLATE_STEM_VARIABLE, normalized.stem)
             graph.LT_execute(self._TEMPLATE_SAVE_COMMAND)
-            unexpected = [item for item in task_outputs[1:] if item.exists()]
-            if unexpected:
-                raise OriginMCPError(
-                    ErrorCode.ORIGIN_ERROR,
-                    "Origin template save created unexpected preview output",
-                )
+            self._verify_template_previews(preview_sentinels)
             if (
                 normalized.is_symlink()
                 or not normalized.is_file()
@@ -519,13 +524,13 @@ class OriginProAdapter:
                     f"Origin template variable cleanup failed: {cleanup_cause}",
                 )
                 primary.__cause__ = cleanup_cause
+                cleanup_errors.clear()
             if primary is not None:
-                for output in task_outputs:
-                    try:
-                        if output.exists() or output.is_symlink():
-                            output.unlink()
-                    except Exception as exc:
-                        cleanup_errors.append(exc)
+                try:
+                    if normalized.exists() or normalized.is_symlink():
+                        normalized.unlink()
+                except Exception as exc:
+                    cleanup_errors.append(exc)
         if primary is None:
             assert result is not None
             return result
@@ -579,13 +584,26 @@ class OriginProAdapter:
         x_index = None if x_column is None else labels.index(x_column)
         y_indices = [labels.index(item) for item in y_columns]
         graph = None
+        owns_graph = False
         before_dirty = self._dirty
         try:
+            before_pages = self._snapshot_graph_pages()
             graph = op.new_graph(template=str(normalized))
             if graph is None:
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin did not create a graph from the managed template",
+                )
+            graph_name = self._require_origin_short_name(graph, "graph")
+            after_pages = self._snapshot_graph_pages()
+            self._verify_new_graph_identity(
+                graph, graph_name, before_pages, after_pages
+            )
+            owns_graph = True
+            if graph_name in self._graph_bindings:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "New Origin graph short name conflicts with a recorded binding",
                 )
             layers = list(graph)
             if len(layers) != 1:
@@ -594,9 +612,15 @@ class OriginProAdapter:
                     "Managed template must create exactly one graph layer",
                 )
             layer = layers[0]
+            layer_name = self._require_origin_short_name(layer, "layer")
+            if layer.plot_list():
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Managed template layer must not contain placeholder plots",
+                )
             plots = []
             for y_index in y_indices:
-                kwargs = {"coly": y_index, "type": 200}
+                kwargs = {"coly": y_index, "type": "?"}
                 if x_index is not None:
                     kwargs["colx"] = x_index
                 plot = layer.add_plot(worksheet, **kwargs)
@@ -607,13 +631,19 @@ class OriginProAdapter:
                     )
                 plots.append(plot)
             layer.rescale()
-            plot_names = [str(plot.name) for plot in plots]
+            actual_plots = layer.plot_list()
+            if not self._same_origin_sequence(actual_plots, plots):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin template layer plots do not exactly match requested bindings",
+                )
+            plot_names = [self._require_origin_short_name(plot, "plot") for plot in plots]
             if len(plot_names) != len(y_columns) or len(set(plot_names)) != len(plot_names):
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin template plot identities do not match requested bindings",
                 )
-            created = CreatedGraph(str(graph.name), str(layer.name), plot_names)
+            created = CreatedGraph(graph_name, layer_name, plot_names)
             self._mark_dirty()
             self._graph_bindings[created.graph_name] = _GraphBinding(
                 layer_name=created.layer_name,
@@ -624,7 +654,7 @@ class OriginProAdapter:
             )
             return created
         except OriginMCPError as exc:
-            cleanup = self._destroy_failed_graph(graph)
+            cleanup = self._destroy_failed_graph(graph if owns_graph else None)
             self._dirty = before_dirty
             if cleanup is None:
                 raise
@@ -633,7 +663,7 @@ class OriginProAdapter:
                 f"{exc.message}; cleanup also failed: {cleanup}",
             ) from exc.__cause__
         except Exception as exc:
-            cleanup = self._destroy_failed_graph(graph)
+            cleanup = self._destroy_failed_graph(graph if owns_graph else None)
             self._dirty = before_dirty
             message = f"Origin failed to create graph from template: {exc}"
             if cleanup is not None:
@@ -1255,17 +1285,137 @@ class OriginProAdapter:
     def _find_exact_graph(graph_name: str):
         try:
             graph = op.find_graph(graph_name)
-        except _COM_EXCEPTIONS as exc:
+        except Exception as exc:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
                 f"Origin failed to resolve graph {graph_name}: {exc}",
             ) from exc
-        if graph is None or graph.name != graph_name:
+        if graph is None:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            )
+        try:
+            exact = graph.name == graph_name
+        except Exception as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to verify graph {graph_name}: {exc}",
+            ) from exc
+        if not exact:
             raise OriginMCPError(
                 ErrorCode.OBJECT_NOT_FOUND,
                 f"Origin graph not found: {graph_name}",
             )
         return graph
+
+    @staticmethod
+    def _verify_template_previews(sentinels: dict[Path, bytes | None]) -> None:
+        changed: list[Path] = []
+        restore_errors: list[BaseException] = []
+        for path, before in sentinels.items():
+            try:
+                if before is None:
+                    if path.exists() or path.is_symlink():
+                        changed.append(path)
+                    continue
+                current = (
+                    path.read_bytes()
+                    if path.is_file() and not path.is_symlink()
+                    else None
+                )
+                if current != before:
+                    changed.append(path)
+                    if not path.is_symlink() and not path.is_dir():
+                        path.write_bytes(before)
+            except Exception as exc:
+                changed.append(path)
+                restore_errors.append(exc)
+        if changed:
+            message = "Origin template save changed an unexpected preview sibling"
+            if restore_errors:
+                message += "; preview restore also failed: " + "; ".join(
+                    str(item) for item in restore_errors
+                )
+            error = OriginMCPError(ErrorCode.ORIGIN_ERROR, message)
+            if restore_errors:
+                raise error from restore_errors[0]
+            raise error
+
+    @classmethod
+    def _snapshot_graph_pages(cls) -> list[tuple[str, object]]:
+        pages = list(op.pages("g"))
+        snapshot: list[tuple[str, object]] = []
+        for page in pages:
+            snapshot.append(
+                (
+                    cls._require_origin_short_name(page, "graph"),
+                    getattr(page, "obj", page),
+                )
+            )
+        return snapshot
+
+    @classmethod
+    def _verify_new_graph_identity(
+        cls,
+        graph: object,
+        graph_name: str,
+        before: list[tuple[str, object]],
+        after: list[tuple[str, object]],
+    ) -> None:
+        before_names = [name for name, _ in before]
+        after_names = [name for name, _ in after]
+        new_names = [name for name in after_names if name not in before_names]
+        if (
+            len(set(before_names)) != len(before_names)
+            or len(set(after_names)) != len(after_names)
+            or len(after) != len(before) + 1
+            or new_names != [graph_name]
+            or graph_name in before_names
+        ):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin did not return a genuinely new graph page",
+            )
+        returned_handle = getattr(graph, "obj", graph)
+        matching_handles = [handle for name, handle in after if name == graph_name]
+        if len(matching_handles) != 1 or not cls._same_origin_object(
+            matching_handles[0], returned_handle
+        ):
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "Origin returned a graph identity that does not match the new page",
+            )
+
+    @staticmethod
+    def _require_origin_short_name(item: object, label: str) -> str:
+        name = item.name
+        if type(name) is not str or not name.strip():
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin returned an invalid {label} short name",
+            )
+        return name
+
+    @staticmethod
+    def _same_origin_object(left: object, right: object) -> bool:
+        if left is right:
+            return True
+        comparison = left == right
+        return type(comparison) is bool and comparison
+
+    @classmethod
+    def _same_origin_sequence(
+        cls,
+        actual: list[object],
+        expected: list[object],
+    ) -> bool:
+        return len(actual) == len(expected) and all(
+            cls._same_origin_object(
+                getattr(left, "obj", left), getattr(right, "obj", right)
+            )
+            for left, right in zip(actual, expected, strict=True)
+        )
 
     @staticmethod
     def _inspection_color(value: object) -> tuple[int, int, int]:
@@ -1394,12 +1544,29 @@ class OriginProAdapter:
         )
         try:
             worksheet = op.find_sheet("w", source_range)
-        except _COM_EXCEPTIONS as exc:
+        except Exception as exc:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
                 f"Origin failed to resolve worksheet {source_range}: {exc}",
             ) from exc
         if worksheet is None:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin worksheet not found: {source_range}",
+            )
+        try:
+            exact_sheet = worksheet.name == sheet_name
+            exact_book = (
+                True
+                if book_name is None
+                else worksheet.get_book().name == book_name
+            )
+        except Exception as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to verify worksheet {source_range}: {exc}",
+            ) from exc
+        if not exact_sheet or not exact_book:
             raise OriginMCPError(
                 ErrorCode.OBJECT_NOT_FOUND,
                 f"Origin worksheet not found: {source_range}",
@@ -1412,7 +1579,7 @@ class OriginProAdapter:
             return None
         try:
             graph.destroy()
-        except _COM_EXCEPTIONS as exc:
+        except Exception as exc:
             return exc
         return None
 

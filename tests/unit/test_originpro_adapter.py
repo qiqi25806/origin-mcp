@@ -32,6 +32,8 @@ class FakeOriginProAPI:
         self.find_sheet_calls: list[tuple[str, str]] = []
         self.created_graphs: list[FakeGraph] = []
         self.new_graph_calls: list[str] = []
+        self.new_graph_error: BaseException | None = None
+        self.pages_error: BaseException | None = None
         self.graphs: dict[str, FakeGraph] = {}
         self.find_graph_calls: list[str] = []
         self.lt_int_calls: list[str] = []
@@ -106,14 +108,30 @@ class FakeOriginProAPI:
 
     def find_sheet(self, kind: str, name: str):
         self.find_sheet_calls.append((kind, name))
-        return self.worksheets.get(name)
+        worksheet = self.worksheets.get(name)
+        requested_sheet = name.split("]", 1)[-1]
+        if (
+            worksheet is not None
+            and worksheet.name == "Sheet1"
+            and requested_sheet != "Sheet1"
+        ):
+            worksheet.name = requested_sheet
+        return worksheet
 
     def new_graph(self, *, template: str):
+        if self.new_graph_error is not None:
+            raise self.new_graph_error
         self.new_graph_calls.append(template)
         graph = FakeGraph(f"Graph{len(self.created_graphs) + 1}")
         self.created_graphs.append(graph)
         self.graphs[graph.name] = graph
         return graph
+
+    def pages(self, kind: str):
+        assert kind == "g"
+        if self.pages_error is not None:
+            raise self.pages_error
+        return iter(self.graphs.values())
 
     def find_graph(self, name: str):
         self.find_graph_calls.append(name)
@@ -163,6 +181,7 @@ class FakeWorksheet:
         self.set_label_error: BaseException | None = None
         self.activate_error: BaseException | None = None
         self.del_col_error: BaseException | None = None
+        self.get_labels_error: BaseException | None = None
 
     def from_df(self, frame: pd.DataFrame, addindex: bool) -> None:
         self.from_df_calls.append((frame.copy(deep=True), addindex))
@@ -187,6 +206,8 @@ class FakeWorksheet:
             raise self.destroy_error
 
     def get_labels(self, kind: str) -> list[str]:
+        if self.get_labels_error is not None:
+            raise self.get_labels_error
         assert kind == "L"
         return list(self.labels)
 
@@ -291,18 +312,22 @@ class FakeGraphLayer:
         self.int_properties: dict[str, int] = {}
         self.float_properties: dict[str, float] = {}
         self.plot_factory = lambda name: FakePlot(name)
+        self.add_plot_returns_none = False
+        self.plot_list_error: BaseException | None = None
         self.labels = {
             "xb": FakeLabel("X"),
             "yl": FakeLabel("Y"),
             "legend": FakeLabel("Legend"),
         }
 
-    def add_plot(self, worksheet, *, coly, type, **kwargs):
+    def add_plot(self, worksheet, *, coly, type="?", **kwargs):
         self.add_plot_calls.append(
             {"worksheet": worksheet, "coly": coly, "type": type, **kwargs}
         )
         if self.add_plot_error is not None:
             raise self.add_plot_error
+        if self.add_plot_returns_none:
+            return None
         plot = self.plot_factory(f"Plot{len(self.add_plot_calls)}")
         self.plots.append(plot)
         return plot
@@ -313,6 +338,8 @@ class FakeGraphLayer:
         self.rescale_calls += 1
 
     def plot_list(self) -> list[FakePlot]:
+        if self.plot_list_error is not None:
+            raise self.plot_list_error
         return list(self.plots)
 
     def axis(self, name: str) -> FakeAxis:
@@ -332,9 +359,10 @@ class FakeGraphLayer:
 
 
 class FakeGraph:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, layers: list[FakeGraphLayer] | None = None) -> None:
         self.name = name
-        self.layer = FakeGraphLayer()
+        self.layers = [FakeGraphLayer()] if layers is None else layers
+        self.layer = self.layers[0] if self.layers else None
         self.destroy_calls = 0
         self.destroy_error: BaseException | None = None
         self.lname_set_calls: list[str] = []
@@ -350,11 +378,10 @@ class FakeGraph:
         self.save_fig_error: BaseException | None = None
 
     def __getitem__(self, index: int) -> FakeGraphLayer:
-        assert index == 0
-        return self.layer
+        return self.layers[index]
 
     def __iter__(self):
-        yield self.layer
+        yield from self.layers
 
     @property
     def lname(self) -> str:
@@ -521,7 +548,421 @@ def test_save_graph_template_rejects_and_cleans_unexpected_preview_output(
 
     assert caught.value.code is ErrorCode.ORIGIN_ERROR
     assert not target.exists()
-    assert not target.with_suffix(".emf").exists()
+    assert target.with_suffix(".emf").read_bytes() == b"preview"
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_save_graph_template_preserves_preexisting_preview_sentinels(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    fail: bool,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = (tmp_path / "stage.otpu").resolve()
+    emf = target.with_suffix(".emf")
+    bmp = target.with_suffix(".bmp")
+    emf.write_bytes(b"existing-emf-sentinel")
+    bmp.write_bytes(b"existing-bmp-sentinel")
+
+    def save_template(command: str) -> None:
+        graph.lt_execute_calls.append(command)
+        target.write_bytes(b"partial" if fail else b"OTPU-template")
+        if fail:
+            raise RuntimeError("save failed")
+
+    graph.LT_execute = save_template
+    if fail:
+        with pytest.raises(OriginMCPError):
+            adapter.save_graph_template("Graph1", target)
+        assert not target.exists()
+    else:
+        result = adapter.save_graph_template("Graph1", target)
+        assert result.path == target
+    assert emf.read_bytes() == b"existing-emf-sentinel"
+    assert bmp.read_bytes() == b"existing-bmp-sentinel"
+
+
+def test_save_graph_template_restores_modified_preview_sentinel(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = (tmp_path / "stage.otpu").resolve()
+    emf = target.with_suffix(".emf")
+    emf.write_bytes(b"sentinel")
+
+    def mutate_preview(command: str) -> None:
+        graph.lt_execute_calls.append(command)
+        target.write_bytes(b"OTPU-template")
+        emf.write_bytes(b"mutated")
+
+    graph.LT_execute = mutate_preview
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.save_graph_template("Graph1", target)
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert emf.read_bytes() == b"sentinel"
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("kind", ["preexisting", "directory", "empty"])
+def test_save_graph_template_rejects_non_owned_target_entry(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = (tmp_path / "stage.otpu").resolve()
+    if kind == "directory":
+        target.mkdir()
+    else:
+        target.write_bytes(b"existing" if kind == "preexisting" else b"")
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.save_graph_template("Graph1", target)
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+    assert graph.activate_calls == 0
+    if target.is_file():
+        assert target.read_bytes() == (b"existing" if kind == "preexisting" else b"")
+
+
+@pytest.mark.parametrize("mode", ["fuzzy", "defect"])
+def test_save_template_requires_exact_graph_lookup_and_maps_defects(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    target = (tmp_path / "stage.otpu").resolve()
+    primary = KeyError("graph lookup defect")
+    if mode == "fuzzy":
+        origin_api.find_graph = lambda name: FakeGraph("OtherGraph")
+    else:
+        origin_api.find_graph = lambda name: (_ for _ in ()).throw(primary)
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.save_graph_template("Graph1", target)
+
+    assert caught.value.code is (
+        ErrorCode.OBJECT_NOT_FOUND if mode == "fuzzy" else ErrorCode.ORIGIN_ERROR
+    )
+    if mode == "defect":
+        assert caught.value.__cause__ is primary
+
+
+@pytest.mark.parametrize("mismatch", ["sheet", "book"])
+def test_create_template_rejects_fuzzy_worksheet_or_book_match(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    mismatch: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("OtherBook" if mismatch == "book" else "Book1")
+    worksheet.name = "OtherSheet" if mismatch == "sheet" else "Sheet1"
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.OBJECT_NOT_FOUND
+    assert origin_api.new_graph_calls == []
+
+
+def test_create_template_maps_unexpected_worksheet_lookup_with_cause(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    primary = KeyError("lookup defect")
+    origin_api.find_sheet = lambda kind, name: (_ for _ in ()).throw(primary)
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+
+
+def test_create_template_rejects_reused_preexisting_page_without_destroy(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    existing = FakeGraph("Graph1")
+    origin_api.graphs[existing.name] = existing
+    origin_api.new_graph = lambda *, template: existing
+    adapter._graph_bindings["Graph1"] = originpro_module._GraphBinding("old", [])
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert existing.destroy_calls == 0
+    assert adapter._graph_bindings["Graph1"].layer_name == "old"
+
+
+def test_create_template_preserves_stale_binding_on_new_name_collision(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    adapter._graph_bindings["Graph1"] = originpro_module._GraphBinding("old", [])
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert origin_api.created_graphs[0].destroy_calls == 1
+    assert adapter._graph_bindings["Graph1"].layer_name == "old"
+
+
+@pytest.mark.parametrize("structure", ["zero", "multi", "placeholder"])
+def test_create_template_rejects_incompatible_layer_or_placeholder_structure(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    structure: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    layers = [] if structure == "zero" else [FakeGraphLayer(), FakeGraphLayer()]
+    if structure == "placeholder":
+        layers = [FakeGraphLayer()]
+        layers[0].plots.append(FakePlot("Placeholder"))
+    graph = FakeGraph("Created", layers)
+
+    def create(*, template: str):
+        origin_api.graphs[graph.name] = graph
+        return graph
+
+    origin_api.new_graph = create
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert graph.destroy_calls == 1
+
+
+@pytest.mark.parametrize("identity", ["duplicate", "empty", "none"])
+def test_create_template_rejects_invalid_added_plot_identity(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    identity: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    graph = FakeGraph("Created")
+    if identity == "duplicate":
+        graph.layer.plot_factory = lambda name: FakePlot("Same")
+    elif identity == "empty":
+        graph.layer.plot_factory = lambda name: FakePlot("")
+    else:
+        graph.layer.add_plot_returns_none = True
+
+    def create(*, template: str):
+        origin_api.graphs[graph.name] = graph
+        return graph
+
+    origin_api.new_graph = create
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force", "Aux"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert graph.destroy_calls == 1
+
+
+def test_create_template_uses_template_auto_plot_type(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "scatter-or-column.otpu").resolve()
+    template.write_bytes(b"OTPU")
+
+    adapter.create_graph_from_template(
+        template, "Book1", "Sheet1", "Time", ["Force", "Aux"]
+    )
+
+    assert [call["type"] for call in origin_api.created_graphs[0].layer.add_plot_calls] == [
+        "?", "?",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "directory"])
+def test_create_template_rejects_unusable_otpu_entries(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    template = (tmp_path / "managed.otpu").resolve()
+    if kind == "empty":
+        template.write_bytes(b"")
+    elif kind == "directory":
+        template.mkdir()
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+    assert origin_api.find_sheet_calls == []
+
+
+def test_create_template_new_graph_defect_preserves_original_cause(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    primary = KeyError("new graph defect")
+    origin_api.new_graph_error = primary
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+
+
+def test_create_template_rejects_new_graph_none_without_cleanup(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    origin_api.new_graph = lambda *, template: None
+
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert origin_api.graphs == {}
+
+
+@pytest.mark.parametrize("operation", ["save", "create"])
+def test_template_adapter_rejects_symbolic_link_otpu(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    real = tmp_path / "real.otpu"
+    real.write_bytes(b"OTPU")
+    link = tmp_path / "link.otpu"
+    try:
+        link.symlink_to(real)
+    except OSError as exc:
+        pytest.skip(f"symbolic links unavailable: {exc}")
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+
+    with pytest.raises(OriginMCPError) as caught:
+        if operation == "save":
+            adapter.save_graph_template("Graph1", link)
+        else:
+            adapter.create_graph_from_template(
+                link, "Book1", "Sheet1", "Time", ["Force"]
+            )
+
+    assert caught.value.code is ErrorCode.INVALID_PARAMETER
+    assert real.read_bytes() == b"OTPU"
+
+
+def test_create_template_destroy_defect_is_secondary_to_primary(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    graph = FakeGraph("Created")
+    primary = KeyError("plot defect")
+    cleanup = RuntimeError("destroy defect")
+    graph.layer.add_plot_error = primary
+    graph.destroy_error = cleanup
+
+    def create(*, template: str):
+        origin_api.graphs[graph.name] = graph
+        return graph
+
+    origin_api.new_graph = create
+    with pytest.raises(OriginMCPError) as caught:
+        adapter.create_graph_from_template(
+            template, "Book1", "Sheet1", "Time", ["Force"]
+        )
+
+    assert caught.value.code is ErrorCode.ORIGIN_ERROR
+    assert caught.value.__cause__ is primary
+    assert "cleanup also failed" in caught.value.message
+    assert "destroy defect" in caught.value.message
 
 
 def test_create_graph_from_template_uses_exact_managed_path_and_numeric_columns(
@@ -546,8 +987,8 @@ def test_create_graph_from_template_uses_exact_managed_path_and_numeric_columns(
     assert result.layer_name == "Layer1"
     assert result.plot_names == ["Plot1", "Plot2"]
     assert origin_api.created_graphs[0].layer.add_plot_calls == [
-        {"worksheet": worksheet, "coly": 1, "type": 200, "colx": 0},
-        {"worksheet": worksheet, "coly": 2, "type": 200, "colx": 0},
+        {"worksheet": worksheet, "coly": 1, "type": "?", "colx": 0},
+        {"worksheet": worksheet, "coly": 2, "type": "?", "colx": 0},
     ]
     assert origin_api.created_graphs[0].layer.rescale_calls == 1
 
@@ -582,7 +1023,11 @@ def test_create_graph_from_template_failure_destroys_only_exact_new_graph(
             def name(self, value):
                 pass
         graph.layer.plot_factory = lambda name: BadNamePlot(name)
-    origin_api.new_graph = lambda *, template: graph
+    def return_failing_graph(*, template: str):
+        origin_api.graphs[graph.name] = graph
+        return graph
+
+    origin_api.new_graph = return_failing_graph
 
     with pytest.raises(OriginMCPError) as caught:
         adapter.create_graph_from_template(
