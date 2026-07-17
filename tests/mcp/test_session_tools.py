@@ -27,6 +27,9 @@ FOUNDATION_TOOLS = {
     "origin_edit_graph",
     "origin_export_graph",
     "origin_save_project",
+    "origin_save_template",
+    "origin_list_templates",
+    "origin_create_from_template",
 }
 CONDA_EXE = Path(r"E:\Anaconda\Scripts\conda.exe")
 WORKTREE = Path(__file__).resolve().parents[2]

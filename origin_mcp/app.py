@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import ValidationError
+from pydantic.json_schema import WithJsonSchema
 
 from origin_mcp.adapters.base import OriginAdapter
 from origin_mcp.config import Settings
-from origin_mcp.errors import OriginMCPError
+from origin_mcp.errors import ErrorCode, OriginMCPError
 from origin_mcp.models import (
     CloseAction,
     ObjectType,
@@ -44,7 +46,21 @@ from origin_mcp.services.styling import (
     ThemeName,
     edit_request_from_tool,
 )
+from origin_mcp.services.templates import TemplateService
 from origin_mcp.sessions import SessionManager
+from origin_mcp.template_models import CreateFromTemplateRequest, SaveTemplateRequest
+
+
+RawString = Annotated[Any, WithJsonSchema({"type": "string"})]
+RawStringList = Annotated[
+    Any,
+    WithJsonSchema({"type": "array", "items": {"type": "string"}}),
+]
+RawStringMap = Annotated[
+    Any,
+    WithJsonSchema({"type": "object", "additionalProperties": {"type": "string"}}),
+]
+RawBoolean = Annotated[Any, WithJsonSchema({"type": "boolean"})]
 
 
 def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
@@ -67,6 +83,7 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     styling_service = StylingService(manager)
     export_service = ExportService(manager)
     analysis_service = AnalysisService(manager)
+    template_service = TemplateService(manager, settings.template_directory)
 
     @app.tool(name="origin_start_session")
     async def origin_start_session(
@@ -230,6 +247,100 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
             fraction,
         )
 
+    def _validation_error(label: str, exc: ValidationError) -> OriginMCPError:
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors()
+        )
+        return OriginMCPError(
+            ErrorCode.INVALID_PARAMETER,
+            f"Invalid {label} request: {details}",
+        )
+
+    async def run_origin_save_template(
+        graph_id: object,
+        name: object,
+        description: object,
+        x_roles: object,
+        y_roles: object,
+        default_theme: object,
+        overwrite: object,
+        raw_extra: dict[str, object] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            try:
+                request = SaveTemplateRequest(
+                    graph_id=graph_id,
+                    name=name,
+                    description=description,
+                    x_roles=x_roles,
+                    y_roles=y_roles,
+                    default_theme=default_theme,
+                    overwrite=overwrite,
+                    **({} if raw_extra is None else raw_extra),
+                )
+            except ValidationError as exc:
+                raise _validation_error("template save", exc) from exc
+            result = await template_service.save_template(request)
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_save_template")
+    async def origin_save_template(
+        graph_id: RawString,
+        name: RawString,
+        x_roles: RawStringList,
+        y_roles: RawStringList,
+        description: RawString = "",
+        default_theme: RawString = "publication",
+        overwrite: RawBoolean = False,
+    ) -> dict[str, Any]:
+        return await run_origin_save_template(
+            graph_id, name, description, x_roles, y_roles, default_theme, overwrite
+        )
+
+    @app.tool(name="origin_list_templates")
+    async def origin_list_templates() -> dict[str, Any]:
+        try:
+            result = await template_service.list_templates()
+            return ToolEnvelope.success(
+                result, warnings=result.warnings
+            ).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    async def run_origin_create_from_template(
+        template_name: object,
+        sheet_id: object,
+        bindings: object,
+        raw_extra: dict[str, object] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            try:
+                request = CreateFromTemplateRequest(
+                    template_name=template_name,
+                    sheet_id=sheet_id,
+                    bindings=bindings,
+                    **({} if raw_extra is None else raw_extra),
+                )
+            except ValidationError as exc:
+                raise _validation_error("template creation", exc) from exc
+            result = await template_service.create_from_template(request)
+            return ToolEnvelope.success(result).model_dump(mode="json")
+        except OriginMCPError as exc:
+            return exc.to_envelope()
+
+    @app.tool(name="origin_create_from_template")
+    async def origin_create_from_template(
+        template_name: RawString,
+        sheet_id: RawString,
+        bindings: RawStringMap,
+    ) -> dict[str, Any]:
+        return await run_origin_create_from_template(
+            template_name, sheet_id, bindings
+        )
+
     @app.tool(name="origin_edit_graph")
     async def origin_edit_graph(
         graph_id: str,
@@ -366,5 +477,68 @@ def create_app(settings: Settings, adapter: OriginAdapter) -> FastMCP:
     smooth_schema = smooth_tool.fn_metadata.arg_model.model_json_schema(by_alias=True)
     smooth_schema["additionalProperties"] = False
     smooth_tool.parameters = smooth_schema
+
+    save_tool = app._tool_manager.get_tool("origin_save_template")
+    create_template_tool = app._tool_manager.get_tool("origin_create_from_template")
+    list_template_tool = app._tool_manager.get_tool("origin_list_templates")
+    if save_tool is None or create_template_tool is None or list_template_tool is None:
+        raise RuntimeError("Registered template MCP tool is unavailable")
+
+    async def origin_save_template_raw_boundary(**arguments: object) -> dict[str, Any]:
+        raw = dict(arguments)
+        known = {
+            "graph_id", "name", "description", "x_roles", "y_roles",
+            "default_theme", "overwrite",
+        }
+        return await run_origin_save_template(
+            graph_id=raw.pop("graph_id"),
+            name=raw.pop("name"),
+            description=raw.pop("description", ""),
+            x_roles=raw.pop("x_roles"),
+            y_roles=raw.pop("y_roles"),
+            default_theme=raw.pop("default_theme", "publication"),
+            overwrite=raw.pop("overwrite", False),
+            raw_extra={key: value for key, value in raw.items() if key not in known},
+        )
+
+    async def origin_create_template_raw_boundary(**arguments: object) -> dict[str, Any]:
+        raw = dict(arguments)
+        known = {"template_name", "sheet_id", "bindings"}
+        return await run_origin_create_from_template(
+            template_name=raw.pop("template_name"),
+            sheet_id=raw.pop("sheet_id"),
+            bindings=raw.pop("bindings"),
+            raw_extra={key: value for key, value in raw.items() if key not in known},
+        )
+
+    async def origin_list_template_raw_boundary(**arguments: object) -> dict[str, Any]:
+        if arguments:
+            return OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Invalid template list request: unknown fields are not allowed",
+            ).to_envelope()
+        return await origin_list_templates()
+
+    for tool, raw_function in (
+        (save_tool, origin_save_template_raw_boundary),
+        (create_template_tool, origin_create_template_raw_boundary),
+        (list_template_tool, origin_list_template_raw_boundary),
+    ):
+        tool.fn = raw_function
+        base_model = tool.fn_metadata.arg_model
+
+        class TemplateRawArgumentModel(base_model):
+            model_config = {**base_model.model_config, "extra": "allow"}
+
+            def model_dump_one_level(self) -> dict[str, Any]:
+                values = super().model_dump_one_level()
+                values.update(self.__pydantic_extra__ or {})
+                return values
+
+        TemplateRawArgumentModel.model_rebuild(force=True)
+        tool.fn_metadata.arg_model = TemplateRawArgumentModel
+        schema = base_model.model_json_schema(by_alias=True)
+        schema["additionalProperties"] = False
+        tool.parameters = schema
 
     return app

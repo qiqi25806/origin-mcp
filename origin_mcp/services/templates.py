@@ -88,6 +88,7 @@ class TemplateService:
     async def list_templates(self) -> TemplateListResult:
         def list_for_session(_: str) -> TemplateListResult:
             warnings: list[str] = []
+            current_version = self._manager.adapter.status().version
             index = self._template_name_index()
             templates: list[TemplateInfo] = []
             candidates: list[str] = []
@@ -102,7 +103,15 @@ class TemplateService:
                 candidates.extend(variants)
             for name in sorted(candidates):
                 try:
-                    templates.append(self._load_pair(name).info)
+                    info = self._load_pair(name).info
+                    templates.append(
+                        info.model_copy(
+                            update={
+                                "compatible": current_version is not None
+                                and info.metadata.origin_version == current_version
+                            }
+                        )
+                    )
                 except OriginMCPError as exc:
                     warnings.append(f"Ignored template {name!r}: {exc.message}")
             return TemplateListResult(templates=templates, warnings=warnings)

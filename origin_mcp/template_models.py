@@ -198,6 +198,7 @@ class TemplateInfo(_StrictModel):
     otpu_path: Path
     metadata_path: Path
     metadata: TemplateMetadata
+    compatible: bool = Field(default=True, strict=True)
 
 
 class SaveTemplateResult(TemplateInfo):

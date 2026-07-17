@@ -19,6 +19,7 @@ from origin_mcp.adapters.base import (
     AdapterSession,
     AdapterStatus,
     AdapterSmoothResult,
+    AdapterTemplateSaveResult,
     CreatedGraph,
     ImportedSheet,
 )
@@ -120,6 +121,13 @@ class OriginProAdapter:
             "span:=__MCP_SMOOTH_FRACTION oy:=col(__MCP_SMOOTH_DEST_COL);"
         ),
     }
+    _TEMPLATE_DIR_VARIABLE = "__MCP_TEMPLATE_DIR"
+    _TEMPLATE_STEM_VARIABLE = "__MCP_TEMPLATE_STEM"
+    _TEMPLATE_SAVE_COMMAND = (
+        "template_saveas filepath:=__MCP_TEMPLATE_DIR$ "
+        "template:=__MCP_TEMPLATE_STEM$ ftype:=0 emf:=0 bmp:=0 "
+        "asksave:=0 loadsys:=0;"
+    )
 
     def __init__(self) -> None:
         self._owns_instance = False
@@ -438,6 +446,199 @@ class OriginProAdapter:
                 ErrorCode.ORIGIN_ERROR,
                 f"Origin failed to inspect graph {graph_name}: {exc}",
             ) from exc
+
+    def save_graph_template(
+        self,
+        graph_name: str,
+        path: Path,
+    ) -> AdapterTemplateSaveResult:
+        self._require_responsive()
+        requested = Path(path)
+        normalized = requested.resolve(strict=False)
+        if (
+            not requested.is_absolute()
+            or requested.suffix.lower() != ".otpu"
+            or not normalized.parent.is_dir()
+            or requested.is_symlink()
+        ):
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Template path must be an absolute .otpu path in an existing directory",
+            )
+        graph = self._find_exact_graph(graph_name)
+        task_outputs = [
+            normalized,
+            normalized.with_suffix(".emf"),
+            normalized.with_suffix(".bmp"),
+        ]
+        primary: BaseException | None = None
+        result: AdapterTemplateSaveResult | None = None
+        cleanup_errors: list[BaseException] = []
+        try:
+            graph.activate()
+            op.LT_set_str(self._TEMPLATE_DIR_VARIABLE, str(normalized.parent))
+            op.LT_set_str(self._TEMPLATE_STEM_VARIABLE, normalized.stem)
+            graph.LT_execute(self._TEMPLATE_SAVE_COMMAND)
+            unexpected = [item for item in task_outputs[1:] if item.exists()]
+            if unexpected:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin template save created unexpected preview output",
+                )
+            if (
+                normalized.is_symlink()
+                or not normalized.is_file()
+                or normalized.stat().st_size <= 0
+            ):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin did not create the exact non-empty OTPU output",
+                )
+            result = AdapterTemplateSaveResult(graph_name, normalized)
+        except OriginMCPError as exc:
+            primary = exc
+        except Exception as exc:
+            primary = OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to save graph template: {exc}",
+            )
+            primary.__cause__ = exc
+        finally:
+            for variable in (
+                self._TEMPLATE_STEM_VARIABLE,
+                self._TEMPLATE_DIR_VARIABLE,
+            ):
+                try:
+                    op.LT_set_str(variable, "")
+                except Exception as exc:
+                    cleanup_errors.append(exc)
+            if primary is None and cleanup_errors:
+                cleanup_cause = cleanup_errors[0]
+                primary = OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    f"Origin template variable cleanup failed: {cleanup_cause}",
+                )
+                primary.__cause__ = cleanup_cause
+            if primary is not None:
+                for output in task_outputs:
+                    try:
+                        if output.exists() or output.is_symlink():
+                            output.unlink()
+                    except Exception as exc:
+                        cleanup_errors.append(exc)
+        if primary is None:
+            assert result is not None
+            return result
+        message = primary.message if isinstance(primary, OriginMCPError) else str(primary)
+        if cleanup_errors:
+            message += "; cleanup also failed: " + "; ".join(map(str, cleanup_errors))
+        if isinstance(primary, OriginMCPError):
+            cause = primary.__cause__
+            error = OriginMCPError(primary.code, message)
+            if cause is not None:
+                raise error from cause
+            raise error
+        raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from primary
+
+    def create_graph_from_template(
+        self,
+        path: Path,
+        book_name: str,
+        sheet_name: str,
+        x_column: str | None,
+        y_columns: list[str],
+    ) -> CreatedGraph:
+        self._require_responsive()
+        requested = Path(path)
+        normalized = requested.resolve(strict=False)
+        if (
+            not requested.is_absolute()
+            or requested.suffix.lower() != ".otpu"
+            or requested.is_symlink()
+            or not normalized.is_file()
+            or normalized.stat().st_size <= 0
+        ):
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Template input must be an exact non-empty managed .otpu file",
+            )
+        worksheet = self._find_worksheet(sheet_name, book_name)
+        try:
+            labels = [str(item) for item in worksheet.get_labels("L")]
+        except Exception as exc:
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                f"Origin failed to read template source columns: {exc}",
+            ) from exc
+        required = ([] if x_column is None else [x_column]) + list(y_columns)
+        if not y_columns or any(item not in labels for item in required):
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                "Origin template source column was not found",
+            )
+        x_index = None if x_column is None else labels.index(x_column)
+        y_indices = [labels.index(item) for item in y_columns]
+        graph = None
+        before_dirty = self._dirty
+        try:
+            graph = op.new_graph(template=str(normalized))
+            if graph is None:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin did not create a graph from the managed template",
+                )
+            layers = list(graph)
+            if len(layers) != 1:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Managed template must create exactly one graph layer",
+                )
+            layer = layers[0]
+            plots = []
+            for y_index in y_indices:
+                kwargs = {"coly": y_index, "type": 200}
+                if x_index is not None:
+                    kwargs["colx"] = x_index
+                plot = layer.add_plot(worksheet, **kwargs)
+                if plot is None:
+                    raise OriginMCPError(
+                        ErrorCode.ORIGIN_ERROR,
+                        "Origin did not bind a requested template plot",
+                    )
+                plots.append(plot)
+            layer.rescale()
+            plot_names = [str(plot.name) for plot in plots]
+            if len(plot_names) != len(y_columns) or len(set(plot_names)) != len(plot_names):
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin template plot identities do not match requested bindings",
+                )
+            created = CreatedGraph(str(graph.name), str(layer.name), plot_names)
+            self._mark_dirty()
+            self._graph_bindings[created.graph_name] = _GraphBinding(
+                layer_name=created.layer_name,
+                plots=[
+                    _PlotBinding(name, book_name, sheet_name, x_column, y_column)
+                    for name, y_column in zip(plot_names, y_columns, strict=True)
+                ],
+            )
+            return created
+        except OriginMCPError as exc:
+            cleanup = self._destroy_failed_graph(graph)
+            self._dirty = before_dirty
+            if cleanup is None:
+                raise
+            raise OriginMCPError(
+                exc.code,
+                f"{exc.message}; cleanup also failed: {cleanup}",
+            ) from exc.__cause__
+        except Exception as exc:
+            cleanup = self._destroy_failed_graph(graph)
+            self._dirty = before_dirty
+            message = f"Origin failed to create graph from template: {exc}"
+            if cleanup is not None:
+                message += f"; cleanup also failed: {cleanup}"
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from exc
 
     def edit_graph(
         self,
