@@ -468,13 +468,17 @@ class OriginProAdapter:
             )
         graph = self._find_exact_graph(graph_name)
         preview_paths = [normalized.with_suffix(".emf"), normalized.with_suffix(".bmp")]
-        preview_sentinels: dict[Path, bytes | None] = {}
+        preview_sentinels: dict[Path, tuple[bool, bytes | None]] = {}
         try:
             for preview in preview_paths:
+                exists = preview.exists() or preview.is_symlink()
                 preview_sentinels[preview] = (
-                    preview.read_bytes()
-                    if preview.is_file() and not preview.is_symlink()
-                    else None
+                    exists,
+                    (
+                        preview.read_bytes()
+                        if preview.is_file() and not preview.is_symlink()
+                        else None
+                    ),
                 )
         except OSError as exc:
             raise OriginMCPError(
@@ -517,6 +521,9 @@ class OriginProAdapter:
                     op.LT_set_str(variable, "")
                 except Exception as exc:
                     cleanup_errors.append(exc)
+            cleanup_errors.extend(
+                self._cleanup_template_previews(preview_sentinels)
+            )
             if primary is None and cleanup_errors:
                 cleanup_cause = cleanup_errors[0]
                 primary = OriginMCPError(
@@ -538,11 +545,9 @@ class OriginProAdapter:
         if cleanup_errors:
             message += "; cleanup also failed: " + "; ".join(map(str, cleanup_errors))
         if isinstance(primary, OriginMCPError):
-            cause = primary.__cause__
-            error = OriginMCPError(primary.code, message)
-            if cause is not None:
-                raise error from cause
-            raise error
+            if not cleanup_errors:
+                raise primary
+            raise OriginMCPError(primary.code, message) from primary
         raise OriginMCPError(ErrorCode.ORIGIN_ERROR, message) from primary
 
     def create_graph_from_template(
@@ -588,18 +593,38 @@ class OriginProAdapter:
         before_dirty = self._dirty
         try:
             before_pages = self._snapshot_graph_pages()
-            graph = op.new_graph(template=str(normalized))
+            ownership_marker = f"__MCP_TEMPLATE_{uuid4().hex}"
+            graph = op.new_graph(
+                lname=ownership_marker,
+                template=str(normalized),
+            )
             if graph is None:
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
                     "Origin did not create a graph from the managed template",
+                )
+            returned_handle = getattr(graph, "obj", graph)
+            reused_by_identity = any(
+                returned_handle is handle for _, handle in before_pages
+            )
+            marker_matches = graph.lname == ownership_marker
+            owns_graph = marker_matches and not reused_by_identity
+            if owns_graph:
+                for _, handle in before_pages:
+                    if self._same_origin_object(returned_handle, handle):
+                        owns_graph = False
+                        break
+            if not owns_graph:
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "Origin did not return an independently created graph candidate",
                 )
             graph_name = self._require_origin_short_name(graph, "graph")
             after_pages = self._snapshot_graph_pages()
             self._verify_new_graph_identity(
                 graph, graph_name, before_pages, after_pages
             )
-            owns_graph = True
+            graph.lname = ""
             if graph_name in self._graph_bindings:
                 raise OriginMCPError(
                     ErrorCode.ORIGIN_ERROR,
@@ -658,10 +683,11 @@ class OriginProAdapter:
             self._dirty = before_dirty
             if cleanup is None:
                 raise
-            raise OriginMCPError(
+            error = OriginMCPError(
                 exc.code,
                 f"{exc.message}; cleanup also failed: {cleanup}",
-            ) from exc.__cause__
+            )
+            raise error from exc
         except Exception as exc:
             cleanup = self._destroy_failed_graph(graph if owns_graph else None)
             self._dirty = before_dirty
@@ -1310,13 +1336,19 @@ class OriginProAdapter:
         return graph
 
     @staticmethod
-    def _verify_template_previews(sentinels: dict[Path, bytes | None]) -> None:
+    def _verify_template_previews(
+        sentinels: dict[Path, tuple[bool, bytes | None]],
+    ) -> None:
         changed: list[Path] = []
-        restore_errors: list[BaseException] = []
-        for path, before in sentinels.items():
+        inspection_errors: list[BaseException] = []
+        for path, (existed, before) in sentinels.items():
             try:
-                if before is None:
+                if not existed:
                     if path.exists() or path.is_symlink():
+                        changed.append(path)
+                    continue
+                if before is None:
+                    if not path.exists() and not path.is_symlink():
                         changed.append(path)
                     continue
                 current = (
@@ -1326,21 +1358,50 @@ class OriginProAdapter:
                 )
                 if current != before:
                     changed.append(path)
-                    if not path.is_symlink() and not path.is_dir():
-                        path.write_bytes(before)
             except Exception as exc:
                 changed.append(path)
-                restore_errors.append(exc)
+                inspection_errors.append(exc)
         if changed:
             message = "Origin template save changed an unexpected preview sibling"
-            if restore_errors:
-                message += "; preview restore also failed: " + "; ".join(
-                    str(item) for item in restore_errors
+            if inspection_errors:
+                message += "; preview inspection also failed: " + "; ".join(
+                    str(item) for item in inspection_errors
                 )
             error = OriginMCPError(ErrorCode.ORIGIN_ERROR, message)
-            if restore_errors:
-                raise error from restore_errors[0]
+            if inspection_errors:
+                raise error from inspection_errors[0]
             raise error
+
+    @staticmethod
+    def _cleanup_template_previews(
+        sentinels: dict[Path, tuple[bool, bytes | None]],
+    ) -> list[BaseException]:
+        errors: list[BaseException] = []
+        for path, (existed, before) in sentinels.items():
+            try:
+                if not existed:
+                    if path.is_file() and not path.is_symlink():
+                        path.unlink()
+                    continue
+                if before is None:
+                    continue
+                current = (
+                    path.read_bytes()
+                    if path.is_file() and not path.is_symlink()
+                    else None
+                )
+                if current != before:
+                    if not path.is_symlink() and not path.is_dir():
+                        path.write_bytes(before)
+                    else:
+                        errors.append(
+                            RuntimeError(
+                                f"Cannot safely restore preview sentinel: {path}"
+                            )
+                        )
+            except Exception as exc:
+                errors.append(exc)
+        return errors
 
     @classmethod
     def _snapshot_graph_pages(cls) -> list[tuple[str, object]]:
