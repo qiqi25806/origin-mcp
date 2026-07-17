@@ -45,3 +45,42 @@ def test_development_requirements_are_exact() -> None:
         "build>=1.2,<2",
         "twine>=5,<7",
     ]
+
+
+def test_windows_ci_verifies_the_package_without_real_origin() -> None:
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+    assert "push:" in workflow
+    assert "pull_request:" in workflow
+    assert "permissions:\n  contents: read" in workflow
+    assert "windows-latest" in workflow
+    assert "python-version: '3.11'" in workflow
+    assert "actions/checkout@v4" in workflow
+    assert "actions/setup-python@v5" in workflow
+    assert "cache: pip" in workflow
+    assert "cache-dependency-path: requirements-dev.txt" in workflow
+    assert "python -m pip install --upgrade pip" in workflow
+    assert "python -m pip install -r requirements-dev.txt" in workflow
+    assert "python -m pip install -e ." in workflow
+    assert "python -m pytest tests/unit tests/mcp -q" in workflow
+    assert "python -m build" in workflow
+    assert "python -m twine check dist/*" in workflow
+    assert "ORIGIN_MCP_RUN_INTEGRATION" not in workflow
+    assert "secrets" not in workflow.lower()
+    assert "origin-mcp.toml" not in workflow
+    assert "tests/integration" not in workflow
+
+
+def test_readmes_publish_the_same_release_badge_block_below_the_title() -> None:
+    badge_block = (
+        "[![CI](https://github.com/qiqi25806/origin-mcp/actions/workflows/ci.yml/badge.svg)]"
+        "(https://github.com/qiqi25806/origin-mcp/actions/workflows/ci.yml) "
+        "[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) "
+        "[![Python 3.11](https://img.shields.io/badge/Python-3.11-blue.svg)]"
+        "(https://www.python.org/downloads/release/python-3110/) "
+        "[![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue.svg)]"
+        "(https://github.com/qiqi25806/origin-mcp/releases/tag/v0.1.0)"
+    )
+
+    for path in (Path("README-en.md"), Path("README-zh.md")):
+        assert path.read_text(encoding="utf-8").splitlines()[1] == badge_block

@@ -1,4 +1,5 @@
 # Origin MCP Phase 1
+[![CI](https://github.com/qiqi25806/origin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/qiqi25806/origin-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Python 3.11](https://img.shields.io/badge/Python-3.11-blue.svg)](https://www.python.org/downloads/release/python-3110/) [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue.svg)](https://github.com/qiqi25806/origin-mcp/releases/tag/v0.1.0)
 
 Origin MCP is a Windows stdio MCP server that controls one independent OriginPro session. Phase 1 supports safe data import, basic plotting and appearance editing, graph inspection, Origin-native smoothing, project/image export, and managed graph templates. It does not attach to an Origin instance that is already open, expose arbitrary Python or LabTalk, or provide fitting.
 

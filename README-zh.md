@@ -1,4 +1,5 @@
 # Origin MCP 第一阶段
+[![CI](https://github.com/qiqi25806/origin-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/qiqi25806/origin-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Python 3.11](https://img.shields.io/badge/Python-3.11-blue.svg)](https://www.python.org/downloads/release/python-3110/) [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-blue.svg)](https://github.com/qiqi25806/origin-mcp/releases/tag/v0.1.0)
 
 Origin MCP 是一个在 Windows 上通过 stdio 运行的 MCP 服务，用于控制一个独立的 OriginPro 会话。第一阶段支持安全数据导入、基本绘图与外观编辑、图形检查、Origin 原生平滑、项目与图像导出以及受管图形模板。它不会连接到已经打开的 Origin 实例，不会暴露任意 Python 或 LabTalk，也不提供拟合功能。
 
