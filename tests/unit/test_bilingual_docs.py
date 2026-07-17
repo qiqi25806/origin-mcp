@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -16,6 +17,32 @@ PIP_FALLBACK_COMMANDS = (
     r".\.venv\Scripts\python.exe -m pip install -r requirements.txt",
     r".\.venv\Scripts\python.exe -m pip install -e .",
 )
+CANONICAL_MIT_LICENSE = """MIT License
+
+Copyright (c) 2026 qiqi25806
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def test_user_docs_exist_in_language_pairs() -> None:
@@ -26,10 +53,7 @@ def test_user_docs_exist_in_language_pairs() -> None:
 
 def test_license_is_the_standard_mit_license_for_qiqi25806() -> None:
     text = Path("LICENSE").read_text(encoding="utf-8")
-    assert text.startswith("MIT License\n\nCopyright (c) 2026 qiqi25806\n")
-    assert "Permission is hereby granted, free of charge, to any person obtaining a copy" in text
-    assert "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR" in text
-    assert "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE" in text
+    assert _normalize_newlines(text) == _normalize_newlines(CANONICAL_MIT_LICENSE)
 
 
 def test_user_docs_cover_origin_preflight_pip_fallback_and_failure_contract() -> None:
@@ -55,10 +79,30 @@ def test_user_docs_cover_origin_preflight_pip_fallback_and_failure_contract() ->
             assert "英文和中文成对" in text
 
         assert "requirements.txt" in text
-        assert "ORIGIN_ERROR" in text
-        assert "SESSION_UNAVAILABLE" in text
+        if path.name.endswith("-en.md"):
+            assert re.search(
+                r"Origin startup automation failures [^.]*`ORIGIN_ERROR`",
+                text,
+            )
+            assert re.search(
+                r"(?:Operations without a usable (?:server-)?owned session|"
+                r"operations without a usable owned session) [^.]*`SESSION_UNAVAILABLE`",
+                text,
+            )
+        else:
+            assert re.search(r"Origin 启动自动化失败[^。]*`ORIGIN_ERROR`", text)
+            assert re.search(
+                r"没有可用的(?:服务)?自有会话时[^。]*`SESSION_UNAVAILABLE`",
+                text,
+            )
         for command in PIP_FALLBACK_COMMANDS:
             assert command in text
+
+
+def test_chinese_contribution_guide_uses_clear_response_structure_term() -> None:
+    text = Path("CONTRIBUTING-zh.md").read_text(encoding="utf-8")
+    assert "成功和失败信封" not in text
+    assert "成功与失败响应结构" in text
 
 
 def test_contribution_guides_have_matching_section_order() -> None:

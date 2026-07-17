@@ -55,7 +55,7 @@ py -3.11 -m venv .venv
 & 'E:\Anaconda\Scripts\conda.exe' run --no-capture-output -n origin-mcp pytest tests/unit tests/mcp -v
 ```
 
-假适配器测试应保持确定性。请覆盖公开的成功和失败信封，包括 `ORIGIN_ERROR` 与 `SESSION_UNAVAILABLE`，但不读取本地许可证状态。
+假适配器测试应保持确定性。请覆盖公开的成功与失败响应结构，包括 `ORIGIN_ERROR` 与 `SESSION_UNAVAILABLE`，但不读取本地许可证状态。
 
 ## 本地显式启用的真实 Origin 测试
 
