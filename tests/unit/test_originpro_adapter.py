@@ -39,8 +39,11 @@ class FakeOriginProAPI:
         self.graphs: dict[str, FakeGraph] = {}
         self.find_graph_calls: list[str] = []
         self.lt_int_calls: list[str] = []
+        self.lt_exec_calls: list[str] = []
+        self.lt_exec_handler = None
         self.ocolor_calls: list[str] = []
         self.lt_set_str_calls: list[tuple[str, str]] = []
+        self.public_lt_set_str_calls: list[tuple[str, str]] = []
         self.lt_strings: dict[str, str] = {}
         self.lt_set_str_cleanup_error: BaseException | None = None
         self.lt_vars: dict[str, float] = {}
@@ -62,6 +65,12 @@ class FakeOriginProAPI:
     def org_ver(self) -> float:
         return 10.2
 
+    def lt_exec(self, command: str) -> bool:
+        self.lt_exec_calls.append(command)
+        if self.lt_exec_handler is not None:
+            self.lt_exec_handler(command)
+        return True
+
     def GetIsModified(self) -> bool:
         return self.modified
 
@@ -72,6 +81,10 @@ class FakeOriginProAPI:
                 Path(path).write_bytes(self.save_output)
             self.modified = False
         return self.save_result
+
+    def set_lt_str(self, name: str, value: str) -> bool:
+        self.public_lt_set_str_calls.append((name, value))
+        return self.LT_set_str(name, value)
 
     def LT_set_str(self, name: str, value: str) -> bool:
         self.lt_set_str_calls.append((name, value))
@@ -190,6 +203,7 @@ class FakeWorksheet:
         self.lt_execute_calls: list[str] = []
         self.lt_execute_error: BaseException | None = None
         self.smooth_output: list[object] = [1.0, 2.0, 3.0]
+        self.smooth_output_label: str | None = None
         self.set_label_error: BaseException | None = None
         self.activate_error: BaseException | None = None
         self.del_col_error: BaseException | None = None
@@ -254,6 +268,8 @@ class FakeWorksheet:
         self.lt_execute_calls.append(command)
         if self.lt_execute_error is not None:
             raise self.lt_execute_error
+        if self.smooth_output_label is not None:
+            self.labels[-1] = self.smooth_output_label
         self.values[self.labels[-1]] = list(self.smooth_output)
 
     def del_col(self, column: int) -> None:
@@ -464,7 +480,7 @@ def test_save_graph_template_uses_fixed_command_private_strings_and_exact_output
         output /= origin_api.lt_strings[OriginProAdapter._TEMPLATE_STEM_VARIABLE] + ".otpu"
         output.write_bytes(b"OTPU-template")
 
-    graph.LT_execute = save_template
+    origin_api.lt_exec_handler = save_template
     result = adapter.save_graph_template("Graph1", target)
 
     assert result.graph_name == "Graph1"
@@ -484,8 +500,31 @@ def test_save_graph_template_uses_fixed_command_private_strings_and_exact_output
         (OriginProAdapter._TEMPLATE_STEM_VARIABLE, ""),
         (OriginProAdapter._TEMPLATE_DIR_VARIABLE, ""),
     ]
+    assert origin_api.public_lt_set_str_calls == origin_api.lt_set_str_calls
     assert not target.with_suffix(".emf").exists()
     assert not target.with_suffix(".bmp").exists()
+
+
+def test_save_graph_template_uses_module_labtalk_for_real_gpage_surface(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    graph = FakeGraph("Graph1")
+    origin_api.graphs[graph.name] = graph
+    target = (tmp_path / "real-gpage.otpu").resolve()
+
+    def save_template(command: str) -> None:
+        target.write_bytes(b"OTPU-template")
+
+    origin_api.lt_exec_handler = save_template
+    graph.LT_execute = None
+
+    result = adapter.save_graph_template("Graph1", target)
+
+    assert result.path == target
+    assert origin_api.lt_exec_calls == [OriginProAdapter._TEMPLATE_SAVE_COMMAND]
 
 
 def test_save_graph_template_failure_cleans_exact_output_and_private_variables(
@@ -504,7 +543,7 @@ def test_save_graph_template_failure_cleans_exact_output_and_private_variables(
         target.write_bytes(b"partial")
         raise primary
 
-    graph.LT_execute = fail_after_write
+    origin_api.lt_exec_handler = fail_after_write
     with pytest.raises(OriginMCPError) as caught:
         adapter.save_graph_template("Graph1", target)
 
@@ -530,7 +569,7 @@ def test_save_graph_template_cleanup_failure_is_not_reported_as_success(
         target.write_bytes(b"OTPU-template")
         origin_api.lt_set_str_cleanup_error = RuntimeError("clear failed")
 
-    graph.LT_execute = save_template
+    origin_api.lt_exec_handler = save_template
     with pytest.raises(OriginMCPError) as caught:
         adapter.save_graph_template("Graph1", target)
 
@@ -560,7 +599,7 @@ def test_save_graph_template_cleans_exact_new_preview_output(
         if failure_stage == "command_failure":
             raise RuntimeError("command failed after preview")
 
-    graph.LT_execute = save_with_preview
+    origin_api.lt_exec_handler = save_with_preview
     with pytest.raises(OriginMCPError) as caught:
         adapter.save_graph_template("Graph1", target)
 
@@ -586,7 +625,7 @@ def test_save_graph_template_command_failure_restores_modified_preview_sentinel(
         sentinel.write_bytes(b"mutated")
         raise RuntimeError("command failed")
 
-    graph.LT_execute = fail_after_mutation
+    origin_api.lt_exec_handler = fail_after_mutation
     with pytest.raises(OriginMCPError) as caught:
         adapter.save_graph_template("Graph1", target)
 
@@ -617,7 +656,7 @@ def test_save_graph_template_preserves_preexisting_preview_sentinels(
         if fail:
             raise RuntimeError("save failed")
 
-    graph.LT_execute = save_template
+    origin_api.lt_exec_handler = save_template
     if fail:
         with pytest.raises(OriginMCPError):
             adapter.save_graph_template("Graph1", target)
@@ -646,7 +685,7 @@ def test_save_graph_template_restores_modified_preview_sentinel(
         target.write_bytes(b"OTPU-template")
         emf.write_bytes(b"mutated")
 
-    graph.LT_execute = mutate_preview
+    origin_api.lt_exec_handler = mutate_preview
     with pytest.raises(OriginMCPError) as caught:
         adapter.save_graph_template("Graph1", target)
 
@@ -685,8 +724,10 @@ def test_save_graph_template_labels_preview_restore_cleanup_accurately(
             monkeypatch.setattr(Path, "write_bytes", fail_preview_restore)
         return True
 
-    origin_api.LT_set_str = clear_variables_then_mutate_preview
-    graph.LT_execute = lambda command: original_write_bytes(target, b"OTPU-template")
+    origin_api.set_lt_str = clear_variables_then_mutate_preview
+    origin_api.lt_exec_handler = lambda command: original_write_bytes(
+        target, b"OTPU-template"
+    )
 
     with pytest.raises(OriginMCPError) as caught:
         adapter.save_graph_template("Graph1", target)
@@ -998,7 +1039,39 @@ def test_create_template_preserves_stale_binding_on_new_name_collision(
     assert adapter._graph_bindings["Graph1"].layer_name == "old"
 
 
-@pytest.mark.parametrize("failure_stage", ["graph_name", "post_snapshot", "identity"])
+def test_create_template_accepts_distinct_wrappers_for_one_new_named_page(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+    graph = FakeGraph("Created")
+
+    class PageProxy:
+        name = "Created"
+        lname = ""
+        obj = object()
+
+    def create(lname: str = "", *, template: str):
+        graph.lname = lname
+        return graph
+
+    origin_api.new_graph = create
+    origin_api.pages_results = [[], [PageProxy()]]
+
+    result = adapter.create_graph_from_template(
+        template, "Book1", "Sheet1", "Time", ["Force"]
+    )
+
+    assert result.graph_name == "Created"
+    assert graph.destroy_calls == 0
+
+
+@pytest.mark.parametrize("failure_stage", ["graph_name", "post_snapshot"])
 def test_create_template_cleans_real_new_page_on_early_identity_failure(
     origin_api: FakeOriginProAPI,
     tmp_path: Path,
@@ -1034,18 +1107,6 @@ def test_create_template_cleans_real_new_page_on_early_identity_failure(
     origin_api.new_graph = create
     if failure_stage == "post_snapshot":
         origin_api.pages_errors = [None, primary]
-    elif failure_stage == "identity":
-        class DefectiveHandle:
-            def __eq__(self, other):
-                raise primary
-
-        class PageProxy:
-            name = "Created"
-            lname = ""
-            obj = DefectiveHandle()
-
-        origin_api.pages_results = [[], [PageProxy()]]
-
     with pytest.raises(OriginMCPError) as caught:
         adapter.create_graph_from_template(
             template, "Book1", "Sheet1", "Time", ["Force"]
@@ -1168,6 +1229,38 @@ def test_create_template_uses_template_auto_plot_type(
     assert [call["type"] for call in origin_api.created_graphs[0].layer.add_plot_calls] == [
         "?", "?",
     ]
+
+
+def test_create_template_accepts_distinct_plot_wrappers_with_same_name_order(
+    origin_api: FakeOriginProAPI,
+    tmp_path: Path,
+) -> None:
+    adapter = OriginProAdapter()
+    adapter.start(visible=False)
+    worksheet = FakeWorksheet("Book1")
+    origin_api.worksheets["[Book1]Sheet1"] = worksheet
+    template = (tmp_path / "managed.otpu").resolve()
+    template.write_bytes(b"OTPU")
+
+    class DistinctWrapperLayer(FakeGraphLayer):
+        def plot_list(self) -> list[FakePlot]:
+            return [FakePlot(plot.name) for plot in self.plots]
+
+    graph = FakeGraph("Created", [DistinctWrapperLayer()])
+
+    def create(lname: str = "", *, template: str):
+        graph.lname = lname
+        origin_api.graphs[graph.name] = graph
+        return graph
+
+    origin_api.new_graph = create
+
+    result = adapter.create_graph_from_template(
+        template, "Book1", "Sheet1", "Time", ["Force", "Aux"]
+    )
+
+    assert result.plot_names == ["Plot1", "Plot2"]
+    assert graph.destroy_calls == 0
 
 
 @pytest.mark.parametrize("kind", ["missing", "empty", "directory"])
@@ -2262,6 +2355,38 @@ def test_smooth_plot_uses_fixed_commands_and_private_numeric_variables(
         "type": 200,
         "colx": 0,
     }
+
+
+def test_smooth_commands_use_expression_aware_wcol_for_private_indices() -> None:
+    for command in OriginProAdapter._SMOOTH_COMMANDS.values():
+        assert "iy:=wcol(__MCP_SMOOTH_SOURCE_COL)" in command
+        assert "oy:=wcol(__MCP_SMOOTH_DEST_COL)" in command
+        assert "iy:=col(__MCP_SMOOTH_SOURCE_COL)" not in command
+        assert "oy:=col(__MCP_SMOOTH_DEST_COL)" not in command
+
+
+def test_smooth_plot_restores_unique_result_label_overwritten_by_origin(
+    origin_api: FakeOriginProAPI,
+) -> None:
+    adapter, worksheet, _ = _smoothing_source(origin_api)
+    worksheet.smooth_output_label = "Force; delete -a"
+
+    result = adapter.smooth_plot(
+        book_name="Book1",
+        sheet_name="SourceSheet",
+        graph_name="Graph1",
+        layer_name="Layer1",
+        source_plot_name="Plot1",
+        x="Time",
+        y="Force; delete -a",
+        method=SmoothMethod.SAVITZKY_GOLAY,
+        window=3,
+        polynomial_order=2,
+        fraction=None,
+    )
+
+    assert worksheet.labels[-1] == result.result_column_name
+    assert worksheet.values[result.result_column_name] == [1.0, 2.0, 3.0]
 
 
 def test_smooth_plot_origin_failure_cleans_only_new_column_and_preserves_cause(

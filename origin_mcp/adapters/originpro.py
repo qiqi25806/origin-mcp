@@ -115,17 +115,17 @@ class OriginProAdapter:
     )
     _SMOOTH_COMMANDS = {
         SmoothMethod.MOVING_AVERAGE: (
-            "smooth iy:=col(__MCP_SMOOTH_SOURCE_COL) method:=aav "
-            "npts:=__MCP_SMOOTH_WINDOW oy:=col(__MCP_SMOOTH_DEST_COL);"
+            "smooth iy:=wcol(__MCP_SMOOTH_SOURCE_COL) method:=aav "
+            "npts:=__MCP_SMOOTH_WINDOW oy:=wcol(__MCP_SMOOTH_DEST_COL);"
         ),
         SmoothMethod.SAVITZKY_GOLAY: (
-            "smooth iy:=col(__MCP_SMOOTH_SOURCE_COL) method:=sg "
+            "smooth iy:=wcol(__MCP_SMOOTH_SOURCE_COL) method:=sg "
             "npts:=__MCP_SMOOTH_WINDOW polyorder:=__MCP_SMOOTH_ORDER "
-            "oy:=col(__MCP_SMOOTH_DEST_COL);"
+            "oy:=wcol(__MCP_SMOOTH_DEST_COL);"
         ),
         SmoothMethod.LOWESS: (
-            "smooth iy:=col(__MCP_SMOOTH_SOURCE_COL) method:=lw prop:=prop "
-            "span:=__MCP_SMOOTH_FRACTION oy:=col(__MCP_SMOOTH_DEST_COL);"
+            "smooth iy:=wcol(__MCP_SMOOTH_SOURCE_COL) method:=lw prop:=prop "
+            "span:=__MCP_SMOOTH_FRACTION oy:=wcol(__MCP_SMOOTH_DEST_COL);"
         ),
     }
     _TEMPLATE_DIR_VARIABLE = "__MCP_TEMPLATE_DIR"
@@ -499,9 +499,9 @@ class OriginProAdapter:
         preview_cleanup_errors: list[BaseException] = []
         try:
             graph.activate()
-            op.LT_set_str(self._TEMPLATE_DIR_VARIABLE, str(normalized.parent))
-            op.LT_set_str(self._TEMPLATE_STEM_VARIABLE, normalized.stem)
-            graph.LT_execute(self._TEMPLATE_SAVE_COMMAND)
+            op.set_lt_str(self._TEMPLATE_DIR_VARIABLE, str(normalized.parent))
+            op.set_lt_str(self._TEMPLATE_STEM_VARIABLE, normalized.stem)
+            op.lt_exec(self._TEMPLATE_SAVE_COMMAND)
             self._verify_template_previews(preview_sentinels)
             if (
                 normalized.is_symlink()
@@ -527,7 +527,7 @@ class OriginProAdapter:
                 self._TEMPLATE_DIR_VARIABLE,
             ):
                 try:
-                    op.LT_set_str(variable, "")
+                    op.set_lt_str(variable, "")
                 except Exception as exc:
                     variable_cleanup_errors.append(exc)
             preview_cleanup_errors.extend(
@@ -663,9 +663,7 @@ class OriginProAdapter:
                 raise graph_name_error
             assert graph_name is not None
             after_pages = self._snapshot_graph_pages()
-            self._verify_new_graph_identity(
-                graph, graph_name, before_pages, after_pages
-            )
+            self._verify_new_graph_identity(graph_name, before_pages, after_pages)
             graph.lname = ""
             if graph_name in self._graph_bindings:
                 raise OriginMCPError(
@@ -1008,6 +1006,9 @@ class OriginProAdapter:
             for variable, value in zip(self._SMOOTH_VARIABLES, variables, strict=True):
                 op.set_lt_var(variable, value)
             worksheet.lt_exec(self._SMOOTH_COMMANDS[method])
+            # The smooth X-Function copies the source long name onto ``oy``.
+            # Restore our collision-resistant result identity before recording it.
+            worksheet.set_label(destination_index, destination_name, "L")
             values = worksheet.to_list(destination_index)
             if not any(self._usable_numeric(value) for value in values):
                 raise OriginMCPError(
@@ -1475,7 +1476,6 @@ class OriginProAdapter:
     @classmethod
     def _verify_new_graph_identity(
         cls,
-        graph: object,
         graph_name: str,
         before: list[_GraphPageSnapshot],
         after: list[_GraphPageSnapshot],
@@ -1493,17 +1493,6 @@ class OriginProAdapter:
             raise OriginMCPError(
                 ErrorCode.ORIGIN_ERROR,
                 "Origin did not return a genuinely new graph page",
-            )
-        returned_handle = getattr(graph, "obj", graph)
-        matching_handles = [
-            page.handle for page in after if page.short_name == graph_name
-        ]
-        if len(matching_handles) != 1 or not cls._same_origin_object(
-            matching_handles[0], returned_handle
-        ):
-            raise OriginMCPError(
-                ErrorCode.ORIGIN_ERROR,
-                "Origin returned a graph identity that does not match the new page",
             )
 
     @staticmethod
@@ -1530,9 +1519,8 @@ class OriginProAdapter:
         expected: list[object],
     ) -> bool:
         return len(actual) == len(expected) and all(
-            cls._same_origin_object(
-                getattr(left, "obj", left), getattr(right, "obj", right)
-            )
+            cls._require_origin_short_name(left, "plot")
+            == cls._require_origin_short_name(right, "plot")
             for left, right in zip(actual, expected, strict=True)
         )
 
