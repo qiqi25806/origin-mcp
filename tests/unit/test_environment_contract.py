@@ -10,6 +10,33 @@ RUNTIME_REQUIREMENTS = {
     "pydantic>=2.8,<3",
 }
 
+EXPECTED_CI_WORKFLOW = """name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip install -e .
+      - run: python -m pytest tests/unit tests/mcp -q
+      - run: python -m build
+      - run: python -m twine check dist/*
+"""
+
 
 def nonblank_noncomment_lines(path: Path) -> list[str]:
     return [
@@ -17,6 +44,10 @@ def nonblank_noncomment_lines(path: Path) -> list[str]:
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
+
+
+def normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def test_environment_pins_supported_runtime() -> None:
@@ -50,25 +81,7 @@ def test_development_requirements_are_exact() -> None:
 def test_windows_ci_verifies_the_package_without_real_origin() -> None:
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
 
-    assert "push:" in workflow
-    assert "pull_request:" in workflow
-    assert "permissions:\n  contents: read" in workflow
-    assert "windows-latest" in workflow
-    assert "python-version: '3.11'" in workflow
-    assert "actions/checkout@v4" in workflow
-    assert "actions/setup-python@v5" in workflow
-    assert "cache: pip" in workflow
-    assert "cache-dependency-path: requirements-dev.txt" in workflow
-    assert "python -m pip install --upgrade pip" in workflow
-    assert "python -m pip install -r requirements-dev.txt" in workflow
-    assert "python -m pip install -e ." in workflow
-    assert "python -m pytest tests/unit tests/mcp -q" in workflow
-    assert "python -m build" in workflow
-    assert "python -m twine check dist/*" in workflow
-    assert "ORIGIN_MCP_RUN_INTEGRATION" not in workflow
-    assert "secrets" not in workflow.lower()
-    assert "origin-mcp.toml" not in workflow
-    assert "tests/integration" not in workflow
+    assert normalize_newlines(workflow) == EXPECTED_CI_WORKFLOW
 
 
 def test_readmes_publish_the_same_release_badge_block_below_the_title() -> None:
