@@ -1,10 +1,19 @@
 # Install and operate Origin MCP
 
-This guide installs the foundation server, configures its security boundary, launches it over stdio, verifies the real-Origin lifecycle, and explains explicit shutdown. The matching Chinese guide is [install-zh.md](install-zh.md).
+This guide installs the foundation server, configures its security boundary, launches it over stdio, verifies the real-Origin lifecycle, and explains explicit shutdown. The matching Chinese guide is [install-zh.md](install-zh.md). User-facing documentation is maintained in English and Chinese pairs in the same commit.
 
 ## 1. Prerequisites
 
-Use Windows, a compatible 64-bit OriginPro installation, and the repository's fixed Anaconda installation at `E:\Anaconda`. The dedicated environment name is `origin-mcp`. This foundation pins stable MCP v1 as `mcp[cli]==1.28.1` and excludes MCP v2 prereleases.
+Use Windows, a compatible, licensed 64-bit OriginPro installed separately, and the repository's fixed Anaconda installation at `E:\Anaconda`. The dedicated environment name is `origin-mcp`. This foundation pins stable MCP v1 as `mcp[cli]==1.28.1` and excludes MCP v2 prereleases.
+
+Complete this preflight checklist before launching the bridge:
+
+1. You must launch OriginPro manually at least once.
+2. Complete the license or network-license prompts and the User Files Folder prompt.
+3. Confirm OriginPro opens normally for the Windows user that will run the bridge.
+4. Use 64-bit Python 3.11 so Python and OriginPro have compatible bitness.
+
+Python dependencies do not replace OriginPro or its license. The bridge does not store product keys or account credentials and does not inspect, modify, emulate, or bypass Origin licensing state. Origin startup automation failures return `ORIGIN_ERROR`; operations without a usable owned session return `SESSION_UNAVAILABLE`.
 
 For an interactive activated prompt, use exactly:
 
@@ -38,7 +47,22 @@ Install the current checkout so both the `pytest.exe` entry point and MCP client
 & 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -m pip install -e .
 ```
 
-## 3. Copy and edit the TOML configuration
+Conda remains the recommended setup.
+
+## 3. Pip fallback with Python 3.11
+
+If the fixed Conda workflow is not appropriate, use Windows 64-bit Python 3.11 and the runtime dependencies in `requirements.txt`:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+This fallback installs Python dependencies only. It does not install OriginPro or provide an Origin license.
+
+## 4. Copy and edit the TOML configuration
 
 ```powershell
 Copy-Item .\origin-mcp.example.toml .\origin-mcp.toml
@@ -64,7 +88,7 @@ Both paths are relative to the configuration file's directory. The creation comm
 
 Security rules are fail-closed: at least one allowed root is required; normalized paths outside all roots return `PATH_NOT_ALLOWED`; and existing output targets return `FILE_EXISTS` while `overwrite_by_default = false`. The foundation `origin_close_session` schema has no per-request overwrite option, so save to a new filename or deliberately change the configured default. Keep `allowed_roots` narrow and never use it to grant access to unrelated sensitive data.
 
-## 4. Launch over stdio
+## 5. Launch over stdio
 
 ```powershell
 $env:ORIGIN_MCP_CONFIG = (Resolve-Path .\origin-mcp.toml).Path
@@ -80,7 +104,7 @@ An MCP client should use:
 - working directory: the repository root
 - environment: `ORIGIN_MCP_CONFIG` set to the absolute `origin-mcp.toml` path
 
-## 5. Use exactly four foundation tools
+## 6. Use exactly four foundation tools
 
 - `origin_start_session` starts one new, independent, server-owned Origin process. It never calls attach and never takes over an existing interactive instance. A server cannot start another session until its owned instance is explicitly closed or cleanup completes.
 - `origin_get_status` probes the owned process and returns its version, visibility, project path, dirty state, ownership, and object counts.
@@ -95,7 +119,7 @@ Close behavior is intentionally distinct:
 
 Always issue an explicit close before terminating the client. If a start or operation times out, do not assume Origin was killed: the serialized worker may finish later, and the server may allow only discard cleanup until ownership is reconciled.
 
-## 6. Run automated and real-Origin verification
+## 7. Run automated and real-Origin verification
 
 Run the unit and MCP tests:
 
@@ -112,7 +136,7 @@ $env:ORIGIN_MCP_RUN_INTEGRATION='1'
 
 The integration test creates a visible independent Origin instance, probes it, and explicitly executes `adapter.close(discard=True)` from `finally`. After the command, verify that neither an Origin process nor an `E:\Anaconda\envs\origin-mcp` Python process was left behind.
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 1. Run `& 'E:\Anaconda\Scripts\conda.exe' --version`. Do not report Conda unavailable before this exact absolute-path check.
 2. If `origin_mcp` cannot be imported by `pytest.exe`, rerun `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -m pip install -e .` from the repository root.

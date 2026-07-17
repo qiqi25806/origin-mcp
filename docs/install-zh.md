@@ -1,10 +1,19 @@
 # 安装与运行 Origin MCP
 
-本指南说明如何安装基础服务、配置安全边界、通过 stdio 启动、验证真实 Origin 生命周期，以及显式关闭会话。对应英文指南为 [install-en.md](install-en.md)。
+本指南说明如何安装基础服务、配置安全边界、通过 stdio 启动、验证真实 Origin 生命周期，以及显式关闭会话。对应英文指南为 [install-en.md](install-en.md)。面向用户的文档在同一次提交中以英文和中文成对维护。
 
 ## 1. 前置条件
 
-使用 Windows、兼容的 64 位 OriginPro，以及本仓库固定的 Anaconda 安装目录 `E:\Anaconda`。专用环境名为 `origin-mcp`。本基础版将稳定 MCP v1 固定为 `mcp[cli]==1.28.1`，并排除 MCP v2 预发布版本。
+使用 Windows、独立安装的兼容且已合法授权的 64 位 OriginPro，以及本仓库固定的 Anaconda 安装目录 `E:\Anaconda`。专用环境名为 `origin-mcp`。本基础版将稳定 MCP v1 固定为 `mcp[cli]==1.28.1`，并排除 MCP v2 预发布版本。
+
+启动桥接器前，请完成以下预检清单：
+
+1. 至少手动启动 OriginPro 一次。
+2. 完成许可证或网络许可证提示以及用户文件文件夹（User Files Folder）提示。
+3. 确认将运行桥接器的 Windows 用户能够正常打开 OriginPro。
+4. 使用 64 位 Python 3.11，确保 Python 与 OriginPro 位数兼容。
+
+Python 依赖不能替代 OriginPro 或其许可证。本桥接器不会存储产品密钥或账户凭据，也不会检查、修改、模拟或绕过 Origin 许可证状态。Origin 启动自动化失败返回 `ORIGIN_ERROR`；没有可用的自有会话时，操作返回 `SESSION_UNAVAILABLE`。
 
 交互式激活命令必须原样使用：
 
@@ -38,7 +47,22 @@
 & 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -m pip install -e .
 ```
 
-## 3. 复制并编辑 TOML 配置
+Conda 仍是推荐的配置方式。
+
+## 3. Python 3.11 pip 备用方案
+
+如果固定 Conda 工作流程不适用，请使用 Windows 64 位 Python 3.11 和 `requirements.txt` 中的运行时依赖：
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+此备用方案只安装 Python 依赖。它不会安装 OriginPro，也不会提供 Origin 许可证。
+
+## 4. 复制并编辑 TOML 配置
 
 ```powershell
 Copy-Item .\origin-mcp.example.toml .\origin-mcp.toml
@@ -64,7 +88,7 @@ directory = "origin_workspace/origin_templates"
 
 安全规则采用默认拒绝：至少需要一个允许根目录；规范化路径位于所有允许目录之外时返回 `PATH_NOT_ALLOWED`；当 `overwrite_by_default = false` 时，已有输出目标返回 `FILE_EXISTS`。基础版 `origin_close_session` 的模式没有逐次请求覆盖选项，因此请保存到新文件名，或有意识地修改配置默认值。`allowed_roots` 应尽可能收窄，绝不能借此授权访问无关的敏感数据。
 
-## 4. 通过 stdio 启动
+## 5. 通过 stdio 启动
 
 ```powershell
 $env:ORIGIN_MCP_CONFIG = (Resolve-Path .\origin-mcp.toml).Path
@@ -80,7 +104,7 @@ MCP 客户端应使用：
 - 工作目录：仓库根目录
 - 环境变量：`ORIGIN_MCP_CONFIG` 指向 `origin-mcp.toml` 的绝对路径
 
-## 5. 只使用四个基础版工具
+## 6. 只使用四个基础版工具
 
 - `origin_start_session` 启动一个全新、独立、由服务拥有的 Origin 进程。它从不执行附加，也不会接管已有交互式实例。在所拥有实例显式关闭或清理完成前，同一服务不能再次启动会话。
 - `origin_get_status` 探测所拥有进程，并返回版本、可见性、项目路径、未保存状态、所有权和对象计数。
@@ -95,7 +119,7 @@ MCP 客户端应使用：
 
 终止客户端前始终显式执行关闭。如果启动或操作超时，不要假定 Origin 已被终止：串行工作线程可能稍后完成，在所有权协调完成前，服务可能只允许丢弃清理。
 
-## 6. 运行自动化与真实 Origin 验证
+## 7. 运行自动化与真实 Origin 验证
 
 运行单元测试和 MCP 测试：
 
@@ -112,7 +136,7 @@ $env:ORIGIN_MCP_RUN_INTEGRATION='1'
 
 集成测试创建一个可见的独立 Origin 实例并进行探测，随后在 `finally` 中显式执行 `adapter.close(discard=True)`。命令结束后，应确认没有残留 Origin 进程，也没有来自 `E:\Anaconda\envs\origin-mcp` 的 Python 进程。
 
-## 7. 故障排查
+## 8. 故障排查
 
 1. 运行 `& 'E:\Anaconda\Scripts\conda.exe' --version`。在完成这个精确的绝对路径检查前，不得报告 Conda 不可用。
 2. 如果 `pytest.exe` 无法导入 `origin_mcp`，请在仓库根目录重新运行 `& 'E:\Anaconda\Scripts\conda.exe' run -n origin-mcp python -m pip install -e .`。

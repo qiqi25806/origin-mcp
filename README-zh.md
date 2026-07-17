@@ -7,12 +7,26 @@ Origin MCP 是一个在 Windows 上通过 stdio 运行的 MCP 服务，用于控
 - [安装与配置](docs/install-zh.md)
 - [数据、绘图、样式、检查、保存与导出](docs/plotting-zh.md)
 - [平滑与受管图形模板](docs/analysis-templates-zh.md)
+- [贡献指南](CONTRIBUTING-zh.md)
+
+面向用户的文档在同一次提交中以英文和中文成对维护。
 
 ## 环境要求与固定 Conda 位置
 
-- Windows 和兼容的 64 位 OriginPro。
+- Windows 和兼容且已合法授权的 64 位 OriginPro。
 - Anaconda 固定安装在 `E:\Anaconda`，环境名为 `origin-mcp`。
 - MCP v1 固定为 `mcp[cli]==1.28.1`，排除 MCP v2 预发布版本。
+
+## Origin 预检与许可证边界
+
+启动桥接器前：
+
+1. 独立安装 OriginPro，然后至少手动启动 OriginPro 一次。
+2. 完成许可证或网络许可证提示以及用户文件文件夹（User Files Folder）提示。
+3. 确认将运行桥接器的 Windows 用户能够正常打开 OriginPro。
+4. 使用 64 位 Python 3.11，确保 Python 与 OriginPro 位数兼容。
+
+Python 依赖不能替代 OriginPro 或其许可证。本桥接器不会存储产品密钥或账户凭据，也不会检查、修改、模拟或绕过 Origin 许可证状态。Origin 启动自动化失败返回 `ORIGIN_ERROR`；没有可用的自有会话时，操作返回 `SESSION_UNAVAILABLE`。
 
 用户提供的交互式激活命令为：
 
@@ -45,6 +59,19 @@ New-Item -ItemType Directory -Force .\origin_workspace\results
 ```
 
 示例配置包含 `[origin]`、`[files]` 和 `[templates]`。相对路径从配置文件所在目录解析。其安全默认值把受管模板放在 `origin_workspace/origin_templates`，把输出放在 `origin_workspace/results`，两者都位于收窄的 `origin_workspace` 允许根目录下。应保持 `allowed_roots` 范围收窄；加入敏感目录属于授权决定，而不是普通便利设置。
+
+### pip 备用方案
+
+推荐使用 Conda。如果固定 Conda 工作流程不适用，请使用 Windows 64 位 Python 3.11 和 `requirements.txt`：
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+此备用方案只安装 Python 依赖；它不会安装 OriginPro，也不会提供 Origin 许可证。
 
 ## 启动 stdio 服务
 

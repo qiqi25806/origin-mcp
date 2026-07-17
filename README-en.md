@@ -7,12 +7,26 @@ User guides:
 - [Installation and configuration](docs/install-en.md)
 - [Data, plotting, styling, inspection, save, and export](docs/plotting-en.md)
 - [Smoothing and managed graph templates](docs/analysis-templates-en.md)
+- [Contribution guide](CONTRIBUTING-en.md)
+
+User-facing documentation is maintained in English and Chinese pairs in the same commit.
 
 ## Requirements and fixed Conda location
 
-- Windows with a compatible 64-bit OriginPro installation.
+- Windows with a compatible, licensed 64-bit OriginPro installation.
 - Anaconda is fixed at `E:\Anaconda`; the environment is `origin-mcp`.
 - MCP v1 is pinned as `mcp[cli]==1.28.1`; MCP v2 prereleases are excluded.
+
+## Origin preflight and licensing boundary
+
+Before starting the bridge:
+
+1. Install OriginPro separately, then launch OriginPro manually at least once.
+2. Complete the license or network-license prompts and the User Files Folder prompt.
+3. Confirm OriginPro opens normally for the Windows user that will run the bridge.
+4. Use 64-bit Python 3.11 so Python and OriginPro have compatible bitness.
+
+Python dependencies do not replace OriginPro or its license. The bridge does not store product keys or account credentials and does not inspect, modify, emulate, or bypass Origin licensing state. Origin startup automation failures return `ORIGIN_ERROR`; operations without a usable owned session return `SESSION_UNAVAILABLE`.
 
 Interactive activation supplied by the user:
 
@@ -45,6 +59,19 @@ New-Item -ItemType Directory -Force .\origin_workspace\results
 ```
 
 The example has `[origin]`, `[files]`, and `[templates]` sections. Relative paths resolve from the configuration file. Its safe defaults keep managed templates in `origin_workspace/origin_templates` and outputs in `origin_workspace/results`, both below the narrow `origin_workspace` allowed root. Keep `allowed_roots` narrow; adding a sensitive directory is an authorization decision, not a convenience setting.
+
+### Pip fallback
+
+Conda is recommended. If the fixed Conda workflow is not appropriate, use Windows 64-bit Python 3.11 with `requirements.txt`:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e .
+```
+
+This fallback installs Python dependencies only; it does not install OriginPro or provide an Origin license.
 
 ## Start the stdio server
 
