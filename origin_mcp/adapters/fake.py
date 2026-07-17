@@ -18,6 +18,7 @@ from origin_mcp.adapters.base import (
     AdapterSession,
     AdapterStatus,
     AdapterSmoothResult,
+    AdapterTemplateSaveResult,
     CreatedGraph,
     ImportedSheet,
 )
@@ -75,6 +76,21 @@ class FakeSmoothingArtifact:
     objects: tuple[AdapterObject, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class FakeTemplateSaveCall:
+    graph_name: str
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class FakeTemplateCreateCall:
+    path: Path
+    book_name: str
+    sheet_name: str
+    x_column: str | None
+    y_columns: list[str]
+
+
 class FakeOriginAdapter:
     def __init__(
         self,
@@ -86,6 +102,7 @@ class FakeOriginAdapter:
         smoothing_report: bool = False,
         smoothing_warnings: tuple[str, ...] = (),
         smoothing_messages: tuple[str, ...] = (),
+        template_failure: str | None = None,
     ) -> None:
         self.alive = False
         self.owns_instance = False
@@ -96,6 +113,7 @@ class FakeOriginAdapter:
         self.smoothing_report = smoothing_report
         self.smoothing_warnings = smoothing_warnings
         self.smoothing_messages = smoothing_messages
+        self.template_failure = template_failure
         self.visible = False
         self.project_path: Path | None = None
         self.objects: list[AdapterObject] = []
@@ -116,6 +134,8 @@ class FakeOriginAdapter:
         self.export_calls: list[FakeExportCall] = []
         self.smoothing_calls: list[FakeSmoothCall] = []
         self.smoothing_artifacts: list[FakeSmoothingArtifact] = []
+        self.template_save_calls: list[FakeTemplateSaveCall] = []
+        self.template_create_calls: list[FakeTemplateCreateCall] = []
         self.max_concurrent_operations = 0
         self._active_operations = 0
         self._operation_lock = threading.Lock()
@@ -580,6 +600,96 @@ class FakeOriginAdapter:
             item for item in self.objects if id(item) not in created_identities
         ]
 
+    def save_graph_template(
+        self,
+        graph_name: str,
+        path: Path,
+    ) -> AdapterTemplateSaveResult:
+        self._require_alive()
+        normalized = Path(path).resolve(strict=False)
+        if (
+            not normalized.is_absolute()
+            or normalized.suffix.lower() != ".otpu"
+            or not normalized.parent.is_dir()
+        ):
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Template path must be an absolute .otpu path in an existing directory",
+            )
+        if graph_name not in self.graph_records:
+            raise OriginMCPError(
+                ErrorCode.OBJECT_NOT_FOUND,
+                f"Origin graph not found: {graph_name}",
+            )
+        if self.template_failure == "save_before":
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, "fake template save failed")
+        self._begin_operation()
+        try:
+            if self.operation_delay:
+                time.sleep(self.operation_delay)
+            normalized.write_bytes(
+                b"OTPU\x00fake-origin-template\x00" + graph_name.encode("utf-8")
+            )
+            self.template_save_calls.append(FakeTemplateSaveCall(graph_name, normalized))
+            if self.template_failure == "save_after_write":
+                raise OriginMCPError(
+                    ErrorCode.ORIGIN_ERROR,
+                    "fake template save failed after writing",
+                )
+            return AdapterTemplateSaveResult(graph_name, normalized)
+        finally:
+            self._end_operation()
+
+    def create_graph_from_template(
+        self,
+        path: Path,
+        book_name: str,
+        sheet_name: str,
+        x_column: str | None,
+        y_columns: list[str],
+    ) -> CreatedGraph:
+        self._require_alive()
+        normalized = Path(path).resolve(strict=False)
+        if normalized.suffix.lower() != ".otpu":
+            raise OriginMCPError(
+                ErrorCode.INVALID_PARAMETER,
+                "Template input path must have the .otpu suffix",
+            )
+        if not normalized.is_file() or normalized.stat().st_size == 0:
+            raise OriginMCPError(
+                ErrorCode.TEMPLATE_INCOMPATIBLE,
+                "Origin template file is missing or empty",
+            )
+        columns = self.sheet_columns(book_name=book_name, sheet_name=sheet_name)
+        requested = ([] if x_column is None else [x_column]) + list(y_columns)
+        if any(column not in columns for column in requested):
+            raise OriginMCPError(
+                ErrorCode.TEMPLATE_INCOMPATIBLE,
+                "Template bindings do not match the worksheet",
+            )
+        if self.template_failure == "create_before":
+            raise OriginMCPError(ErrorCode.ORIGIN_ERROR, "fake template create failed")
+        self.template_create_calls.append(
+            FakeTemplateCreateCall(
+                normalized, book_name, sheet_name, x_column, list(y_columns)
+            )
+        )
+        created = self.create_plot(
+            sheet_name,
+            PlotType.MULTI_CURVE,
+            x_column,
+            list(y_columns),
+            None,
+            book_name=book_name,
+        )
+        if self.template_failure == "create_after_graph":
+            self.delete_graph(created.graph_name)
+            raise OriginMCPError(
+                ErrorCode.ORIGIN_ERROR,
+                "fake template create failed after graph creation",
+            )
+        return created
+
     def export_graph(
         self,
         graph_name: str,
@@ -657,6 +767,8 @@ class FakeOriginAdapter:
         self.export_calls.clear()
         self.smoothing_calls.clear()
         self.smoothing_artifacts.clear()
+        self.template_save_calls.clear()
+        self.template_create_calls.clear()
 
     def probe(self) -> bool:
         self._require_alive()
@@ -687,6 +799,18 @@ class FakeOriginAdapter:
                 ErrorCode.SESSION_UNAVAILABLE,
                 "Origin session is unavailable",
             )
+
+    def _begin_operation(self) -> None:
+        with self._operation_lock:
+            self._active_operations += 1
+            self.max_concurrent_operations = max(
+                self.max_concurrent_operations,
+                self._active_operations,
+            )
+
+    def _end_operation(self) -> None:
+        with self._operation_lock:
+            self._active_operations -= 1
 
     @staticmethod
     def _axis_limits(values: list[object]) -> tuple[float, float, float]:

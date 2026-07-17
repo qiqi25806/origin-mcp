@@ -47,6 +47,12 @@ class CreatedGraph:
 
 
 @dataclass(frozen=True, slots=True)
+class AdapterTemplateSaveResult:
+    graph_name: str
+    path: Path
+
+
+@dataclass(frozen=True, slots=True)
 class AdapterSmoothResult:
     book_name: str
     sheet_name: str
@@ -158,6 +164,21 @@ class OriginAdapter(Protocol):
     def cleanup_smoothing(self, result: AdapterSmoothResult) -> None: ...
 
     def delete_graph(self, graph_name: str) -> None: ...
+
+    def save_graph_template(
+        self,
+        graph_name: str,
+        path: Path,
+    ) -> AdapterTemplateSaveResult: ...
+
+    def create_graph_from_template(
+        self,
+        path: Path,
+        book_name: str,
+        sheet_name: str,
+        x_column: str | None,
+        y_columns: list[str],
+    ) -> CreatedGraph: ...
 
     def export_graph(
         self,
